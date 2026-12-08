@@ -2,6 +2,7 @@
 
 import json
 import zipfile
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -222,3 +223,47 @@ async def test_empty_scopes_produce_valid_empty_json(factory, tmp_path):
         await build_export(s, job, tmp_path / "e.zip")
     with zipfile.ZipFile(tmp_path / "e.zip") as zf:
         assert json.loads(zf.read("retro.json")) == [] and json.loads(zf.read("ai.json")) == []
+
+
+async def test_worker_does_not_turn_a_stuck_export_ready(factory, monkeypatch, tmp_path):
+    """조회가 이미 failed 로 보여 준 멈춘 작업(1시간 넘게 pending)을 워커가 뒤늦게 ready 로 바꾸지
+    않는다 — 시작 때 멈췄으면 만들지 않고, 만드는 사이 1시간을 넘기거나 닫혔으면 파일을 지운다."""
+    from types import SimpleNamespace
+
+    from app.worker.tasks import exports as task_mod
+
+    monkeypatch.setattr(task_mod, "get_worker_session_factory", lambda: factory)
+    monkeypatch.setattr(
+        task_mod, "get_settings", lambda: SimpleNamespace(auth=SimpleNamespace(export_dir=tmp_path))
+    )
+    notified: list[str] = []
+
+    async def _notify(user_id, export_id):
+        notified.append(export_id)
+
+    monkeypatch.setattr(task_mod, "_notify_ready", _notify)
+
+    old = datetime.now(UTC) - timedelta(hours=2)
+    async with factory.begin() as s:
+        stuck = await RequestExportUseCase(ExportRepository(s)).execute(
+            _U, ["retro"], "json", now=old
+        )
+    await task_mod.build_export_task.run(stuck.id)
+    async with factory.begin() as s:
+        assert (await ExportRepository(s).get(stuck.id)).status == "failed"
+
+    # 만드는 사이 새 요청이 닫았다(failed) — ready 로 덮지 않고 파일을 지운다
+    async with factory.begin() as s:
+        fresh = await RequestExportUseCase(ExportRepository(s)).execute(_OTHER, ["retro"], "json")
+    real_build = task_mod.build_export
+
+    async def _build_then_close(session, job, target):
+        await real_build(session, job, target)
+        async with factory.begin() as s2:
+            await ExportRepository(s2).save(replace(job, status="failed"))
+
+    monkeypatch.setattr(task_mod, "build_export", _build_then_close)
+    await task_mod.build_export_task.run(fresh.id)
+    async with factory.begin() as s:
+        assert (await ExportRepository(s).get(fresh.id)).status == "failed"
+    assert not list(tmp_path.iterdir()) and notified == []
