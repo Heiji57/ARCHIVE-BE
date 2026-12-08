@@ -98,3 +98,33 @@ async def test_stream_opened_before_commit_ignores_previous_turn(monkeypatch):
 async def test_stream_without_after_keeps_old_behavior(monkeypatch):
     got = await _stream(monkeypatch, [], after=None)
     assert got == [{"type": "done", "messageId": "msg_a1"}]
+
+
+# ── 차례가 겹칠 때 — 답에 남은 replyTo 로 자기 차례를 가린다 ──────────────────────
+# 차례 1(msg_u1)이 진행 중일 때 msg_u2 를 보내면 저장 순서가 u1, u2, a1 이 된다. a1 은 u2 를
+# 보지 못하고 만든 답이므로 after=msg_u2 스트림을 닫으면 안 된다.
+_OVERLAP = [
+    _m("msg_u1", "user"),
+    _m("msg_u2", "user"),
+    _m("msg_a1", "assistant", context={"replyTo": "msg_u1"}),
+]
+
+
+def test_finished_answer_skips_answer_of_an_overlapping_turn():
+    assert ai_router._finished_answer(_OVERLAP, "msg_u2") is None
+    assert ai_router._finished_answer(_OVERLAP, "msg_u1").id == "msg_a1"
+    done = [*_OVERLAP, _m("msg_a2", "assistant", context={"replyTo": "msg_u2"})]
+    assert ai_router._finished_answer(done, "msg_u2").id == "msg_a2"
+    failed = [*_OVERLAP, _m("msg_e2", "assistant", context={"error": "X", "replyTo": "msg_u2"})]
+    assert ai_router._finished_answer(failed, "msg_u2").id == "msg_e2"
+
+
+async def test_stream_ignores_terminal_events_of_other_turns(monkeypatch):
+    events = [
+        {"type": "done", "messageId": "msg_a1", "proposalIds": [], "replyTo": "msg_u1"},
+        {"type": "error", "code": "AI_LLM_UNAVAILABLE", "replyTo": "msg_u1"},
+        {"type": "step", "text": "확인하고 있어요"},
+        {"type": "done", "messageId": "msg_a2", "proposalIds": [], "replyTo": "msg_u2"},
+    ]
+    got = await _stream(monkeypatch, events, after="msg_u2")
+    assert got == events[2:]

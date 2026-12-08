@@ -112,25 +112,30 @@ async def run_ai_turn_task(
         meter.input_tokens = meter.output_tokens = 0  # 커밋으로 기록됨 — 아래 실패가 다시 세지 않게
         await sink.flush()  # 커밋 뒤 — 제안 행이 보이는 상태에서 카드를 띄운다
         await sink.emit(
-            {"type": "done", "messageId": answer_id, "proposalIds": outcome.proposal_ids}
+            {
+                "type": "done",
+                "messageId": answer_id,
+                "proposalIds": outcome.proposal_ids,
+                "replyTo": message_id,
+            }
         )
     except MessageNotYetVisibleError as exc:
         # 요청 트랜잭션이 아직 커밋 전 — 요약 워커와 같은 방식으로 잠시 뒤 다시(AsyncContextTask).
         if self.request.retries < _VISIBILITY_RETRIES:
             raise self.retry(exc=exc, countdown=1) from exc
-        await _fail(sink, conversation_id, user_id, "AI_CONVERSATION_NOT_FOUND")
+        await _fail(sink, conversation_id, user_id, "AI_CONVERSATION_NOT_FOUND", reply_to=message_id)
         return
     except AIServiceException:
         _log.warning("run_ai_turn.llm_failed", conversation_id=conversation_id, exc_info=True)
-        await _fail(sink, conversation_id, user_id, "AI_LLM_UNAVAILABLE", meter)
+        await _fail(sink, conversation_id, user_id, "AI_LLM_UNAVAILABLE", meter, reply_to=message_id)
         return
     except BaseAppException as e:
-        await _fail(sink, conversation_id, user_id, e.code, meter)
+        await _fail(sink, conversation_id, user_id, e.code, meter, reply_to=message_id)
         return
     except Exception:
         # 태스크 최상위 경계 — 무엇이 깨져도 FE 가 '진행 중'에 매달리지 않게 error 를 보낸다.
         _log.exception("run_ai_turn.failed", conversation_id=conversation_id)
-        await _fail(sink, conversation_id, user_id, "INTERNAL_ERROR", meter)
+        await _fail(sink, conversation_id, user_id, "INTERNAL_ERROR", meter, reply_to=message_id)
         return
     finally:
         await redis.aclose()
@@ -149,6 +154,7 @@ async def _fail(
     user_id: str,
     code: str,
     meter: TokenMeter | None = None,
+    reply_to: str | None = None,
 ) -> None:
     """롤백된 차례의 제안은 버리고, 실패를 기록한 뒤 error 를 보낸다.
 
@@ -167,9 +173,9 @@ async def _fail(
     try:
         async with _get_container()() as request:
             await (await request.get(ConversationsUseCase)).record_failure(
-                user_id, conversation_id, code
+                user_id, conversation_id, code, reply_to=reply_to
             )
     except Exception:
         # 실패 기록마저 실패해도 error 이벤트는 보낸다.
         _log.exception("run_ai_turn.record_failure_failed", conversation_id=conversation_id)
-    await sink.emit({"type": "error", "code": code})
+    await sink.emit({"type": "error", "code": code, "replyTo": reply_to})
