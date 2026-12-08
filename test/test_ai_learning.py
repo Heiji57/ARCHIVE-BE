@@ -296,6 +296,26 @@ def test_slot_start():
     assert slot_start(datetime(2026, 11, 16, 23, 5, tzinfo=_SEOUL)).hour == 18
 
 
+def test_slot_start_is_fixed_when_dst_repeats_midnight():
+    """자정이 두 번 오는 날(America/Havana 2026-11-01) — 시간대 시작이 한 시각으로 고정된다."""
+    havana = ZoneInfo("America/Havana")
+    first = datetime(2026, 11, 1, 0, 30, tzinfo=havana, fold=0)
+    second = datetime(2026, 11, 1, 0, 30, tzinfo=havana, fold=1)
+    later = datetime(2026, 11, 1, 5, 0, tzinfo=havana)
+    starts = {slot_start(t).astimezone(UTC) for t in (first, second, later)}
+    assert len(starts) == 1
+
+
+def test_done_at_undone_app_time_is_not_evidence():
+    """되돌린 적용의 시각 기록이 지워져도, 그 시각 그대로 끝낸 것(app_time)은 증거가 아니다."""
+    events = [
+        _ev("todo_done", 1, tid=f"t{i}", hour=10, minutes=30, day="2026-11-15", app_time=True)
+        for i in range(6)
+    ]
+    m = build_model(events, _NOW, _TODAY)
+    assert sum(m.hours.get("*", [0.0])) == 0.0 and m.minutes == {}
+
+
 def test_hidden_suggestion_is_not_ignored_until_shown_again():
     def vis(type_, hours, sid):
         return _ev(type_, 1 + hours / 24, suggestion_id=sid, kind="free_slot",
@@ -852,6 +872,43 @@ async def test_reopen_forgets_same_day_done(factory):
             ("2026-11-15", ""),
             ("2026-11-16", ""),
             ("2026-11-16", "suggestion:s1"),
+        ]
+
+
+async def test_undo_marks_done_at_app_time_before_forgetting_source(factory):
+    """적용 → 사용자가 끝냄 → 되돌림: 적용의 시간 기록을 지워도 끝냄은 앱이 정한 시각으로 남는다.
+
+    표시가 없으면 남은 끝냄이 '사용자가 정한 시각' 으로 세어져 앱이 고른 칸이 '평소 시간' 이 됐다.
+    사용자가 그 뒤 직접 옮긴 다음의 끝냄은 표시하지 않는다."""
+    async with factory.begin() as s:
+        repo = BehaviorRepository(s)
+
+        async def add(type_, minutes_ago, tid, **data):
+            await repo.add_event(_USER, BehaviorEvent(
+                type_, _NOW - timedelta(minutes=minutes_ago), tid, data))
+
+        await add("todo_retimed", 60, "todo_a", hour=10, minutes=30, source="suggestion:s1")
+        await add("todo_done", 50, "todo_a", hour=10, minutes=30, day="2026-11-16")
+        await add("todo_retimed", 40, "todo_b", hour=10, minutes=30, source="suggestion:s1")
+        await add("todo_retimed", 30, "todo_b", hour=15, minutes=60)  # 사용자가 직접 옮김
+        await add("todo_done", 20, "todo_b", hour=15, minutes=60, day="2026-11-16")
+        await add("todo_done", 10, "todo_c", hour=9, minutes=30, day="2026-11-16")  # 무관
+        await LearningService(repo, AiSettingsRepository(s)).forget_source(
+            _USER, "suggestion:s1"
+        )
+    async with factory.begin() as s:
+        rows = await s.execute(
+            text(
+                "SELECT todo_id, type, data->>'app_time', data->>'source' FROM ai_behavior_events"
+                " WHERE user_id = :u ORDER BY created_at, id"
+            ),
+            {"u": _USER},
+        )
+        assert [tuple(r) for r in rows] == [
+            ("todo_a", "todo_done", "true", None),
+            ("todo_b", "todo_retimed", None, None),
+            ("todo_b", "todo_done", None, None),
+            ("todo_c", "todo_done", None, None),
         ]
 
 

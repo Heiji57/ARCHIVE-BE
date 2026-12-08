@@ -157,7 +157,8 @@ def build_model(
             add_hour(d.get("tag"), d.get("hour"), _RETIMED_HOUR_WEIGHT * w)
             add_minutes(d.get("tag"), d.get("minutes"))
         elif e.type == "todo_done":
-            if d.get("source") or (e.todo_id or "") in app_timed:
+            # app_time = 되돌린 적용이 정한 시각 그대로 끝낸 것(그 적용 기록은 지워졌다).
+            if d.get("source") or d.get("app_time") or (e.todo_id or "") in app_timed:
                 continue
             add_hour(d.get("tag"), d.get("hour"), w)
             add_minutes(d.get("tag"), d.get("minutes"))

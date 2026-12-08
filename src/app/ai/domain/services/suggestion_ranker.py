@@ -49,7 +49,8 @@ def slot_start(local_now: datetime) -> datetime:
 
     이 시각 전 반응으로만 순위를 낸다."""
     start = {"morning": 0, "afternoon": 12, "evening": 18}[daypart(local_now.hour)]
-    return local_now.replace(hour=start, minute=0, second=0, microsecond=0)
+    # fold=0 — DST 로 같은 벽시계가 두 번 오는 날에도 시간대 시작이 하나로 고정되게.
+    return local_now.replace(hour=start, minute=0, second=0, microsecond=0, fold=0)
 
 
 def rank_seed(user_id: str, day: str, ctx: dict[str, str]) -> str:
