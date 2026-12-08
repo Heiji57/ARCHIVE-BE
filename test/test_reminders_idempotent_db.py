@@ -135,3 +135,35 @@ async def test_weekly_email_smtp_failure_releases_claim_for_retry(factory, monke
     monkeypatch.setattr(reminders, "send_email", ok_send)
     await reminders._for_each_user(reminders._weekly_email, _WEEKLY_NOW)
     assert sent == ["remind-idem@example.invalid"]
+
+
+async def test_weekly_email_finds_adjusted_week_summary_by_end_date(factory, monkeypatch):
+    """주 시작 요일을 바꾼 주의 요약(6일 등)은 시작일이 today-7 이 아니어도 메일에 실린다."""
+    from app.retrospective.domain.models.retro_summary import RetroSummary
+    from app.retrospective.domain.models.value_objects import SummaryStatus, SummaryType
+    from app.retrospective.infrastructure.persistence.repositories.retro_summary_repo import (
+        RetroSummaryRepository,
+    )
+
+    async with factory.begin() as s:
+        await RetroSummaryRepository(s).save(
+            RetroSummary(
+                id="summ_remind_idem_6d",
+                user_id=_USER,
+                summary_type=SummaryType.WEEKLY,
+                period_start=date(2026, 11, 10),  # 6일 주(11/10~11/15)
+                period_end=date(2026, 11, 15),
+                status=SummaryStatus.COMPLETED,
+                content=None,
+                edited_content="보정된 주의 첫 문단",
+                created_at=datetime.now(UTC),
+            )
+        )
+    bodies: list[str] = []
+
+    async def capture(to, subject, body):  # type: ignore[no-untyped-def]
+        bodies.append(body)
+
+    monkeypatch.setattr(reminders, "send_email", capture)
+    await reminders._for_each_user(reminders._weekly_email, _WEEKLY_NOW)
+    assert len(bodies) == 1 and "보정된 주의 첫 문단" in bodies[0]

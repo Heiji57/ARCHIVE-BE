@@ -349,9 +349,16 @@ async def _weekly_email(session, target, settings, local_now):  # type: ignore[n
     done = sum(1 for t in todos if t.status == TaskStatus.DONE)
     retros = len(await JournalEntryRepository(session).find_by_period(target.user_id, start, end))
     _, overdue = await TodoRepository(session).count_open_due(target.user_id, today.isoformat())
-    summary = await RetroSummaryRepository(session).find_by_period(
-        target.user_id, SummaryType.WEEKLY, start
-    )
+    # 어제 끝난 주간 요약 — 주 시작 요일을 바꾼 주는 6·8일 등으로 보정돼(adjust_week_after_
+    # start_change) 시작일이 start 가 아닐 수 있어 끝 날로 찾는다.
+    ending_yesterday = [
+        s
+        for s in await RetroSummaryRepository(session).find_overlapping(
+            target.user_id, SummaryType.WEEKLY, end, end
+        )
+        if s.period_end == end
+    ]
+    summary = max(ending_yesterday, key=lambda s: s.period_start, default=None)
     summary_text = ""
     if summary is not None and summary.status == SummaryStatus.COMPLETED:
         body = summary.edited_content or (summary.content.text if summary.content else "")
