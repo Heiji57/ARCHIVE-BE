@@ -95,7 +95,7 @@ async def run_ai_turn_task(
 ) -> None:
     structlog.contextvars.bind_contextvars(user_id=user_id)
     redis = Redis.from_url(get_settings().redis.cache_url, decode_responses=True)
-    sink = CommitAwareSink(RedisEventSink(redis, conversation_id))
+    sink = CommitAwareSink(RedisEventSink(redis, conversation_id, reply_to=message_id))
     meter = TokenMeter()
     try:
         async with _get_container()() as request:
@@ -123,11 +123,15 @@ async def run_ai_turn_task(
         # 요청 트랜잭션이 아직 커밋 전 — 요약 워커와 같은 방식으로 잠시 뒤 다시(AsyncContextTask).
         if self.request.retries < _VISIBILITY_RETRIES:
             raise self.retry(exc=exc, countdown=1) from exc
-        await _fail(sink, conversation_id, user_id, "AI_CONVERSATION_NOT_FOUND", reply_to=message_id)
+        await _fail(
+            sink, conversation_id, user_id, "AI_CONVERSATION_NOT_FOUND", reply_to=message_id
+        )
         return
     except AIServiceException:
         _log.warning("run_ai_turn.llm_failed", conversation_id=conversation_id, exc_info=True)
-        await _fail(sink, conversation_id, user_id, "AI_LLM_UNAVAILABLE", meter, reply_to=message_id)
+        await _fail(
+            sink, conversation_id, user_id, "AI_LLM_UNAVAILABLE", meter, reply_to=message_id
+        )
         return
     except BaseAppException as e:
         await _fail(sink, conversation_id, user_id, e.code, meter, reply_to=message_id)

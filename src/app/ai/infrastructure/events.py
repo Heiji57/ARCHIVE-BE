@@ -12,11 +12,17 @@ CHANNEL = "ai:conversation:{conversation_id}"
 
 
 class RedisEventSink:
-    def __init__(self, redis: Redis, conversation_id: str) -> None:
+    """`reply_to`(차례를 시작한 사용자 메시지 id)를 주면 모든 이벤트에 `replyTo` 로 붙인다 —
+    차례가 겹쳐도 SSE(`after`)가 다른 차례의 진행·끝 이벤트를 걸러 낸다."""
+
+    def __init__(self, redis: Redis, conversation_id: str, reply_to: str | None = None) -> None:
         self._redis = redis
         self._channel = CHANNEL.format(conversation_id=conversation_id)
+        self._reply_to = reply_to
 
     async def emit(self, event: dict[str, Any]) -> None:
+        if self._reply_to and "replyTo" not in event:
+            event = {**event, "replyTo": self._reply_to}
         await self._redis.publish(self._channel, json.dumps(event, ensure_ascii=False))
 
 

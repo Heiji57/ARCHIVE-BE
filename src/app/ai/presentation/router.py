@@ -264,8 +264,8 @@ async def stream_conversation(
                     except (json.JSONDecodeError, AttributeError):
                         yield {"data": msg["data"]}
                         return
-                    if event_type in _TERMINAL and after is not None and reply_to:
-                        # 어느 차례의 끝인지 표시돼 있다 — 다른 차례의 done·error 는 넘긴다.
+                    if after is not None and reply_to:
+                        # 어느 차례의 이벤트인지 표시돼 있다 — 다른 차례의 진행·제안·끝은 넘긴다.
                         if reply_to != after:
                             continue
                     elif event_type == "done" and after is not None:
