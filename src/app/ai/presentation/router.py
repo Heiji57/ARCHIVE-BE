@@ -199,10 +199,26 @@ def _finished_answer(messages: list[ChatMessage], after: str | None) -> ChatMess
     """
     if after is None:
         return messages[-1] if messages and messages[-1].role == "assistant" else None
+    # 답에는 그 차례를 시작한 사용자 메시지(`replyTo`)가 남는다 — 차례가 겹쳐 이전 차례의 답이
+    # 새 메시지 뒤에 저장돼도 그 답으로 닫지 않는다.
+    tagged = next(
+        (m for m in messages if m.role == "assistant" and _reply_to(m) == after), None
+    )
+    if tagged is not None:
+        return tagged
     idx = next((i for i, m in enumerate(messages) if m.id == after), None)
     if idx is None:
         return None
-    return next((m for m in messages[idx + 1 :] if m.role == "assistant"), None)
+    # replyTo 가 없는 옛 답만 위치로 본다(다른 차례로 표시된 답은 이 차례의 답이 아니다).
+    return next(
+        (m for m in messages[idx + 1 :] if m.role == "assistant" and _reply_to(m) is None),
+        None,
+    )
+
+
+def _reply_to(message: ChatMessage) -> str | None:
+    value = (message.context or {}).get("replyTo")
+    return value if isinstance(value, str) else None
 
 
 @router.get("/conversations/{conversation_id}/stream")
@@ -244,10 +260,15 @@ async def stream_conversation(
                     try:
                         payload = json.loads(msg["data"])
                         event_type, message_id = payload.get("type"), payload.get("messageId")
+                        reply_to = payload.get("replyTo")
                     except (json.JSONDecodeError, AttributeError):
                         yield {"data": msg["data"]}
                         return
-                    if event_type == "done" and after is not None:
+                    if event_type in _TERMINAL and after is not None and reply_to:
+                        # 어느 차례의 끝인지 표시돼 있다 — 다른 차례의 done·error 는 넘긴다.
+                        if reply_to != after:
+                            continue
+                    elif event_type == "done" and after is not None:
                         # done 은 커밋 뒤에 오므로 답이 보인다 — 이 차례의 답이 아니면 넘긴다.
                         answer = _finished_answer(
                             await use_case.messages(current_user.id, conversation_id), after

@@ -80,6 +80,28 @@ async def test_one_at_a_time_and_three_per_day(factory):
         assert later.status == "pending"
 
 
+async def test_stuck_export_reads_as_failed_and_limit_is_checked_before_closing_it(factory):
+    """멈춘 작업을 닫은 뒤 429 를 던지면 에러 응답 롤백으로 닫기도 사라진다 — 한도를 먼저 본다.
+
+    닫히기 전에도 GET 은 멈춘 작업을 실패로 보여 준다(진행 중으로 남아 보이지 않게).
+    """
+    now = datetime.now(UTC)
+    async with factory.begin() as s:
+        uc = RequestExportUseCase(ExportRepository(s))
+        for _ in range(2):
+            job = await uc.execute(_U, ["retro"], "md", now=now)
+            await ExportRepository(s).save(_ready(job, now))
+        stuck = await uc.execute(_U, ["todo"], "md", now=now)  # 세 번째 — 워커가 죽었다
+        later = now + timedelta(hours=2)
+        get = GetExportUseCase(ExportRepository(s), UserRepository(s))
+        assert (await get.execute(_U, stuck.id, now)).status == "pending"
+        assert (await get.execute(_U, stuck.id, later)).status == "failed"
+        with pytest.raises(ExportDailyLimitException):
+            await uc.execute(_U, ["ai"], "md", now=later)
+        # 429 경로에서는 아무것도 쓰지 않는다(그 요청은 롤백된다)
+        assert (await ExportRepository(s).get(stuck.id)).status == "pending"
+
+
 def _ready(job: ExportJob, now: datetime) -> ExportJob:
     from dataclasses import replace
 

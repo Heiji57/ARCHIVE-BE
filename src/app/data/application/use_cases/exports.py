@@ -37,16 +37,18 @@ class RequestExportUseCase:
     ) -> ExportJob:
         now = now or datetime.now(UTC)
         pending = await self._repo.find_pending(user_id)
-        if pending is not None:
-            if now - pending.created_at < EXPORT_STUCK_AFTER:
-                raise ExportInProgressException()
-            # 워커가 죽어 영원히 pending 인 작업이 새 요청을 막지 않게 — 실패로 닫는다.
-            await self._repo.save(replace(pending, status="failed"))
+        if pending is not None and not _is_stuck(pending, now):
+            raise ExportInProgressException()
+        # 한도는 멈춘 작업을 닫기 전에 본다 — 에러 응답은 요청 트랜잭션을 롤백하므로(develop.md
+        # §16) 닫은 뒤 429 를 던지면 닫기도 사라진다. 멈춘 작업은 조회 때도 실패로 보인다(_check).
         since = datetime.fromtimestamp(now.timestamp() - _DAY_SECONDS, UTC)
         if await self._repo.count_since(user_id, since) >= EXPORT_DAILY_LIMIT:
             raise ExportDailyLimitException(
                 details=[{"limit": EXPORT_DAILY_LIMIT, "windowSeconds": _DAY_SECONDS}]
             )
+        if pending is not None:
+            # 워커가 죽어 영원히 pending 인 작업이 새 요청을 막지 않게 — 실패로 닫는다.
+            await self._repo.save(replace(pending, status="failed"))
         job = ExportJob(
             id=generate_id("exp"),
             user_id=user_id,
@@ -89,9 +91,17 @@ def _local_date(at: datetime, tz: str) -> date:
         return at.astimezone(UTC).date()
 
 
+def _is_stuck(job: ExportJob, now: datetime) -> bool:
+    return job.status == "pending" and now - job.created_at >= EXPORT_STUCK_AFTER
+
+
 def _check(job: ExportJob | None, now: datetime | None) -> ExportJob:
     if job is None:
         raise ExportNotFoundException()
-    if job.is_expired(now or datetime.now(UTC)):
+    now = now or datetime.now(UTC)
+    if job.is_expired(now):
         raise ExportExpiredException()
+    if _is_stuck(job, now):
+        # 워커가 죽어 멈춘 작업 — 다음 요청이 닫기 전에도 '진행 중' 으로 보이지 않게(읽기만).
+        return replace(job, status="failed")
     return job
