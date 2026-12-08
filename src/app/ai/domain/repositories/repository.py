@@ -188,14 +188,23 @@ class IBehaviorRepository(ABC):
 
     @abstractmethod
     async def save_model(
-        self, user_id: str, model: BehaviorModel, computed_at: datetime, signature: str
-    ) -> None:
-        """`signature` = 캐시 키(기록 서명 + 시간대)."""
+        self,
+        user_id: str,
+        model: BehaviorModel,
+        computed_at: datetime,
+        key: str,
+        signature: str,
+    ) -> bool:
+        """사용자별 잠금을 잡고 기록 서명이 아직 `signature`(계산 전에 읽은 값)일 때만 저장한다.
+
+        계산하는 사이 기록이 바뀌었으면(특히 `reset` 이 커밋됨) 저장하지 않고 False — 지운 기록의
+        통계를 되살리지 않는다. 잠금은 트랜잭션 끝까지 — `reset` 과 순서가 정해진다.
+        """
         ...
 
     @abstractmethod
     async def reset(self, user_id: str) -> None:
-        """기록과 통계를 모두 지운다."""
+        """기록과 통계를 모두 지운다(`save_model` 과 같은 사용자별 잠금을 먼저 잡는다)."""
         ...
 
     @abstractmethod

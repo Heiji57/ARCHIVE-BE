@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +11,9 @@ from app.ai.infrastructure.persistence.models.learning_model import (
     AiUserModelModel,
 )
 from app.shared.domain.utils.id import generate_id
+
+# 사용자별 통계 저장·지우기 순서를 정하는 트랜잭션 잠금(pg_advisory_xact_lock 두 키 형식).
+_LOCK_SQL = text("SELECT pg_advisory_xact_lock(hashtext('ai_user_models'), hashtext(:user_id))")
 
 
 class BehaviorRepository(IBehaviorRepository):
@@ -89,10 +92,19 @@ class BehaviorRepository(IBehaviorRepository):
         return BehaviorModel.from_json(dict(m.model)), m.computed_at, m.signature
 
     async def save_model(
-        self, user_id: str, model: BehaviorModel, computed_at: datetime, signature: str
-    ) -> None:
+        self,
+        user_id: str,
+        model: BehaviorModel,
+        computed_at: datetime,
+        key: str,
+        signature: str,
+    ) -> bool:
+        await self._session.execute(_LOCK_SQL, {"user_id": user_id})
+        # 잠금을 잡은 뒤의 새 스냅숏(READ COMMITTED)으로 다시 본다 — 그사이 커밋된 지우기가 보인다.
+        if await self.event_signature(user_id) != signature:
+            return False
         stmt = insert(AiUserModelModel).values(
-            user_id=user_id, model=model.to_json(), computed_at=computed_at, signature=signature
+            user_id=user_id, model=model.to_json(), computed_at=computed_at, signature=key
         )
         await self._session.execute(
             stmt.on_conflict_do_update(
@@ -100,12 +112,14 @@ class BehaviorRepository(IBehaviorRepository):
                 set_={
                     "model": stmt.excluded.model,
                     "computed_at": computed_at,
-                    "signature": signature,
+                    "signature": key,
                 },
             )
         )
+        return True
 
     async def reset(self, user_id: str) -> None:
+        await self._session.execute(_LOCK_SQL, {"user_id": user_id})
         await self._session.execute(
             delete(AiBehaviorEventModel).where(AiBehaviorEventModel.user_id == user_id)
         )

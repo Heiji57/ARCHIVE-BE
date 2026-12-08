@@ -4,6 +4,7 @@
 할 일 수정 알림, 내려놓기 → 되돌리면 되살림, 학습 끄기·지우기, 효과 지표)을 본다.
 """
 
+import asyncio
 import os
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -513,7 +514,7 @@ async def factory():
 async def _cache_model(repo: BehaviorRepository, model: BehaviorModel) -> None:
     """지금 기록·_NOW 시간대의 캐시로 저장 — 다음 추천이 이 통계를 그대로 쓴다."""
     sig = await repo.event_signature(_USER)
-    await repo.save_model(_USER, model, _NOW, cache_key(sig, slot_start(_LOCAL_NOW)))
+    assert await repo.save_model(_USER, model, _NOW, cache_key(sig, slot_start(_LOCAL_NOW)), sig)
 
 
 async def _events(s) -> list[tuple[str, str | None]]:
@@ -852,3 +853,48 @@ async def test_reopen_forgets_same_day_done(factory):
             ("2026-11-16", ""),
             ("2026-11-16", "suggestion:s1"),
         ]
+
+
+async def test_reset_during_recompute_does_not_resave_stale_model(factory):
+    """통계를 다시 계산하는 사이 `DELETE /ai/learning` 이 커밋되면 옛 통계를 저장하지 않는다."""
+    async with factory.begin() as s:
+        await BehaviorRepository(s).add_event(_USER, BehaviorEvent(
+            "todo_moved", _NOW, "todo_lr_late", {"from": "2026-11-10", "to": "2026-11-12"}))
+
+    async def model_rows() -> int:
+        async with factory.begin() as s:
+            return int(await s.scalar(
+                text("SELECT count(*) FROM ai_user_models WHERE user_id = :u"), {"u": _USER}
+            ))
+
+    # 1) 계산 중(서명·기록을 읽음) → 지우기 커밋 → 저장: 건너뛴다
+    async with factory() as a:
+        await a.begin()
+        repo_a = BehaviorRepository(a)
+        sig = await repo_a.event_signature(_USER)
+        async with factory.begin() as b:
+            await BehaviorRepository(b).reset(_USER)
+        saved = await repo_a.save_model(_USER, BehaviorModel(reactions=5), _NOW, f"{sig}@0", sig)
+        await a.commit()
+    assert saved is False and await model_rows() == 0
+
+    # 2) 저장이 먼저(커밋 전) → 지우기는 저장이 커밋될 때까지 기다렸다 지운다
+    async with factory.begin() as s:
+        await BehaviorRepository(s).add_event(_USER, BehaviorEvent(
+            "todo_moved", _NOW, "todo_lr_late", {"from": "2026-11-10", "to": "2026-11-12"}))
+
+    async def reset() -> None:
+        async with factory.begin() as b:
+            await BehaviorRepository(b).reset(_USER)
+
+    async with factory() as a:
+        await a.begin()
+        repo_a = BehaviorRepository(a)
+        sig = await repo_a.event_signature(_USER)
+        assert await repo_a.save_model(_USER, BehaviorModel(), _NOW, f"{sig}@0", sig)
+        task = asyncio.create_task(reset())
+        await asyncio.sleep(0.3)
+        assert not task.done()  # 저장한 요청이 끝나길 기다린다
+        await a.commit()
+    await asyncio.wait_for(task, 5)
+    assert await model_rows() == 0

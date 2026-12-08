@@ -6,7 +6,9 @@
   기록으로 다시 계산한다. 추천 반응은 시간대 시작 전 것만 순위에 쓴다(`build_model(cutoff=)` — 같은
   시간대 안에서 남은 추천이 흔들리지 않게). 서명은 기록보다 **먼저** 읽는다 — 그 사이 들어온
   기록은 다음에 서명이 달라 다시 계산된다(놓치지 않음). 기록을 남길 때 캐시 행을 건드리지 않아
-  동시 요청끼리 행 잠금·교착이 없다. `_MAX_AGE` 가 지나도 다시 계산한다.
+  동시 요청끼리 행 잠금·교착이 없다. 저장은 사용자별 잠금 안에서 서명을 다시 보고 달라졌으면
+  건너뛴다 — 계산하는 사이 `DELETE /ai/learning` 이 커밋돼도 지운 기록의 통계를 되살리지 않는다.
+  `_MAX_AGE` 가 지나도 다시 계산한다.
 - 추천·제안 적용이 바꾼 할 일 기록에는 `source` 를 붙이고, 되돌리면 그 기록을 지운다.
 - 끝낸 할 일을 다시 열면 그날 직접 끝낸 기록을 지운다(실수로 눌렀다 푼 것은 세지 않는다).
 """
@@ -106,7 +108,7 @@ class LearningService:
             user_id, cutoff - timedelta(days=EVENT_RETENTION_DAYS)
         )
         model = build_model(events, now, local_now.date(), cutoff=cutoff)
-        await self._repo.save_model(user_id, model, now, key)
+        await self._repo.save_model(user_id, model, now, key, signature)
         return model
 
     async def metrics(self, user_id: str, local_now: datetime) -> LearningMetrics:
