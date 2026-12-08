@@ -95,6 +95,9 @@ async def build_export_task(self: Any, export_id: str) -> None:
         # — 조회가 이미 failed 로 보여 준 작업이 뒤늦게 ready 가 되지 않게.
         current = await repo.get(job.id)
         late = current is None or current.status != "pending" or current.is_stuck(now)
+        # 같은 작업이 두 번 돌아 먼저 끝난 쪽이 ready 로 만들었으면 그 파일(같은 키)은 지우지 않는다
+        # — 지우면 ready 행이 없는 파일을 가리킨다.
+        keep_file = current is not None and current.status == "ready"
         if late:
             if current is not None and current.status == "pending":
                 await repo.save(replace(current, status="failed"))
@@ -102,7 +105,8 @@ async def build_export_task(self: Any, export_id: str) -> None:
             await repo.save(ready)
     if late:
         _log.warning("export.finished_too_late", export_id=export_id)
-        storage.remove(key)
+        if not keep_file:
+            storage.remove(key)
         return
     try:
         await _notify_ready(job.user_id, job.id)
