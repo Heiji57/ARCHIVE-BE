@@ -7,10 +7,10 @@
 - 영구 삭제는 청크·임베딩까지. 다른 사용자 것은 건드리지 못한다.
 """
 
-import os
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from _testdb import require_test_db_url
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -38,10 +38,6 @@ from app.topic.infrastructure.persistence.repositories.chunk_repo import (
     TodoEmbeddingRepository,
 )
 
-_TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://ADMIN:heijiADMIN20090220!@localhost:5437/archive",
-)
 _A, _B = "usr_redesign_trash_a", "usr_redesign_trash_b"
 _VEC = "[" + ",".join(["0.1"] * 768) + "]"
 
@@ -59,7 +55,7 @@ class _Settings:
 
 @pytest.fixture
 async def factory():
-    engine = create_async_engine(_TEST_DB_URL)
+    engine = create_async_engine(require_test_db_url())
     f = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with f.begin() as s:
@@ -193,6 +189,32 @@ async def test_series_trashed_and_restored_together_with_calendar_reset(factory)
         assert len(await repo.find_all_exceptions("todo_tr_base", _A)) == 1
 
 
+async def test_exception_row_of_trashed_series_cannot_be_purged_alone(factory):
+    rule = '{"unit": "day", "interval": 1}'
+    async with factory.begin() as s:
+        await _todo(s, "todo_tr_pb", rule=rule)
+        await _todo(
+            s,
+            "todo_tr_pe",
+            series_id="todo_tr_pb",
+            original_date_key="2026-11-17",
+            date_key="2026-11-17",
+        )
+        repo = TodoRepository(s)
+        await DeleteTodoUseCase(repo).execute("todo_tr_pb", _A, "all")
+        with pytest.raises(TrashItemNotFoundException):
+            await _trash(s).purge(_A, "todo", "todo_tr_pe")
+        await _trash(s).restore(_A, "todo", "todo_tr_pb")
+        assert len(await repo.find_all_exceptions("todo_tr_pb", _A)) == 1  # 회차가 그대로
+        # base 로는 시리즈 전체가 영구 삭제된다
+        await DeleteTodoUseCase(repo).execute("todo_tr_pb", _A, "all")
+        await _trash(s).purge(_A, "todo", "todo_tr_pb")
+        left = await s.scalar(
+            text("SELECT count(*) FROM todos WHERE id IN ('todo_tr_pb', 'todo_tr_pe')")
+        )
+        assert left == 0
+
+
 async def test_entry_trash_hides_chunks_restore_conflict_and_purge(factory):
     async with factory.begin() as s:
         await _entry(s, "ent_tr_1")
@@ -323,3 +345,93 @@ async def test_due_today_counts_date_only_todos_like_overdue_does(factory):
         await _todo(s, "todo_tr_due2", date_key="2026-11-10")  # 지난 마감
         due_today, overdue = await TodoRepository(s).count_open_due(_A, "2026-11-16")
         assert (due_today, overdue) == (1, 1)
+
+
+async def test_event_restored_in_google_is_imported_again_after_auto_trash(factory):
+    """Google 에서 지운 일정 → 휴지통(gid 비움) → Google 에서 되살린 같은 일정이 다시 들어온다."""
+    from types import SimpleNamespace
+
+    from app.google_calendar.application.use_cases.sync_calendar_events import (
+        SyncCalendarEventsUseCase,
+    )
+    from app.google_calendar.domain.models.calendar_connection import GoogleCalendarConnection
+    from app.google_calendar.infrastructure.api.google_calendar_client import (
+        CalendarEventsPage,
+        RawCalendarEvent,
+    )
+
+    now = datetime.now(UTC)
+    conn = GoogleCalendarConnection(
+        id="gcc_tr",
+        user_id=_A,
+        google_user_id="g",
+        access_token="tok",
+        refresh_token="r",
+        token_expires_at=now + timedelta(hours=1),
+        scope="s",
+        created_at=now,
+    )
+
+    class _Conn:
+        async def find_by_user_id(self, user_id):
+            return conn
+
+        async def save(self, c):
+            return c
+
+    class _Events:
+        async def delete_by_google_ids(self, user_id, ids):
+            pass
+
+    def _event(status: str) -> RawCalendarEvent:
+        return RawCalendarEvent(
+            google_event_id="g_back",
+            calendar_id="primary",
+            title="되살린 일정",
+            description=None,
+            location=None,
+            start_at=None,
+            end_at=None,
+            all_day=True,
+            date_key="2026-11-16",
+            timezone=None,
+            status=status,
+            html_link=None,
+        )
+
+    class _Api:
+        def __init__(self, event) -> None:
+            self.event = event
+
+        async def list_events(self, *a, **kw):
+            return CalendarEventsPage([self.event], "next")
+
+    class _AutoDelete:
+        async def find_by_user_id(self, user_id):
+            return SimpleNamespace(calendar_auto_delete_todo=True)
+
+    config = SimpleNamespace(
+        calendar_sync_staleness_seconds=0,
+        calendar_initial_window_days=30,
+        calendar_future_window_days=30,
+    )
+
+    async def sync(s, event) -> None:
+        await SyncCalendarEventsUseCase(
+            _Conn(),
+            _Events(),
+            _Api(event),  # type: ignore[arg-type]
+            config,  # type: ignore[arg-type]
+            TodoRepository(s),
+            _AutoDelete(),  # type: ignore[arg-type]
+        ).execute(_A, force=True)
+
+    async with factory.begin() as s:
+        await _todo(s, "todo_tr_gback", gid="g_back")
+        await sync(s, _event("cancelled"))
+        trashed = await TodoRepository(s).find_trashed("todo_tr_gback", _A)
+        assert trashed is not None and trashed.google_event_id is None
+
+        await sync(s, _event("confirmed"))
+        back = await TodoRepository(s).find_by_google_event_ids(_A, ["g_back"])
+        assert [t.title for t in back] == ["되살린 일정"]

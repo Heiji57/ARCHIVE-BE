@@ -21,6 +21,7 @@ from app.ai.application.use_cases.suggestions import (
     UndoSuggestionUseCase,
 )
 from app.ai.application.use_cases.usage import GetAiUsageUseCase
+from app.ai.domain.models.conversation import ChatMessage
 from app.ai.infrastructure.events import CHANNEL
 from app.ai.presentation.requests.requests import (
     AddMemoryRequest,
@@ -207,16 +208,33 @@ async def post_message(
     return ApiResponse.accepted(MessageResponse.from_entity(message))
 
 
+def _finished_answer(messages: list[ChatMessage], after: str | None) -> ChatMessage | None:
+    """이미 끝난 차례의 답(assistant) — 없으면 None(아직 진행 중).
+
+    after(POST 가 돌려준 사용자 메시지 id)가 있으면 그 메시지 **뒤의** 답만 본다. 202 는 요청
+    커밋 전에 나가므로, 일찍 연 스트림은 아직 그 메시지를 못 보고 이전 차례의 답을 마지막으로
+    본다 — 그 답으로 닫으면 안 된다. after 가 없으면 예전처럼 마지막 메시지가 답이면 끝.
+    """
+    if after is None:
+        return messages[-1] if messages and messages[-1].role == "assistant" else None
+    idx = next((i for i, m in enumerate(messages) if m.id == after), None)
+    if idx is None:
+        return None
+    return next((m for m in messages[idx + 1 :] if m.role == "assistant"), None)
+
+
 @router.get("/conversations/{conversation_id}/stream")
 async def stream_conversation(
     conversation_id: str,
     use_case: FromDishka[ConversationsUseCase],
     current_user: UserContext = Depends(get_current_user),
+    after: str | None = Query(default=None, max_length=64),
 ) -> EventSourceResponse:
     """한 차례의 진행 — `step`(진행 문장) · `delta`(답 글자) · `proposal` · `done` · `error`.
 
-    먼저 구독한 뒤 상태를 본다: 마지막 메시지가 이미 답(assistant)이면 차례가 끝난 것이라
-    `done` 을 한 번 보내고 닫는다(구독 전에 끝난 차례를 놓치지 않게).
+    먼저 구독한 뒤 상태를 본다: 차례가 이미 끝났으면(`_finished_answer`) `done` 을 한 번 보내고
+    닫는다(구독 전에 끝난 차례를 놓치지 않게). `after`(보낸 사용자 메시지 id)를 주면 그 메시지
+    뒤의 답만 끝으로 보고, 다른 답을 가리키는 `done` 이벤트는 넘긴다.
     """
     await use_case.messages(current_user.id, conversation_id)  # 소유 확인(404)
 
@@ -227,8 +245,8 @@ async def stream_conversation(
         await pubsub.subscribe(channel)
         try:
             messages = await use_case.messages(current_user.id, conversation_id)
-            if messages and messages[-1].role == "assistant":
-                last = messages[-1]
+            last = _finished_answer(messages, after)
+            if last is not None:
                 error = (last.context or {}).get("error")
                 event = (
                     {"type": "error", "code": error}
@@ -241,11 +259,21 @@ async def stream_conversation(
                 async for msg in pubsub.listen():
                     if msg["type"] != "message":
                         continue
-                    yield {"data": msg["data"]}
                     try:
-                        if json.loads(msg["data"]).get("type") in _TERMINAL:
-                            return
+                        payload = json.loads(msg["data"])
+                        event_type, message_id = payload.get("type"), payload.get("messageId")
                     except (json.JSONDecodeError, AttributeError):
+                        yield {"data": msg["data"]}
+                        return
+                    if event_type == "done" and after is not None:
+                        # done 은 커밋 뒤에 오므로 답이 보인다 — 이 차례의 답이 아니면 넘긴다.
+                        answer = _finished_answer(
+                            await use_case.messages(current_user.id, conversation_id), after
+                        )
+                        if answer is None or answer.id != message_id:
+                            continue
+                    yield {"data": msg["data"]}
+                    if event_type in _TERMINAL:
                         return
         except TimeoutError:
             yield {"data": json.dumps({"type": "error", "code": "TIMEOUT"})}

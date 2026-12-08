@@ -13,12 +13,14 @@ import structlog
 from dishka import AsyncContainer, make_async_container
 from redis.asyncio import Redis
 
+from app.ai.application.services.agent import TokenMeter
 from app.ai.application.use_cases.ai_settings import AiSettingsUseCase
 from app.ai.application.use_cases.conversations import (
     ConversationsUseCase,
     MessageNotYetVisibleError,
     RunAiTurnUseCase,
 )
+from app.ai.application.use_cases.usage import AiUsageService
 from app.ai.domain.repositories.repository import IConversationRepository
 from app.ai.infrastructure.container.providers import AiProvider
 from app.ai.infrastructure.events import CommitAwareSink, RedisEventSink
@@ -94,13 +96,20 @@ async def run_ai_turn_task(
     structlog.contextvars.bind_contextvars(user_id=user_id)
     redis = Redis.from_url(get_settings().redis.cache_url, decode_responses=True)
     sink = CommitAwareSink(RedisEventSink(redis, conversation_id))
+    meter = TokenMeter()
     try:
         async with _get_container()() as request:
             options = await (await request.get(AiSettingsUseCase)).turn_options(user_id)
             use_case = await request.get(RunAiTurnUseCase)
             outcome, answer_id = await use_case.execute(
-                user_id, conversation_id, sink, expect_message_id=message_id, **options
+                user_id,
+                conversation_id,
+                sink,
+                expect_message_id=message_id,
+                meter=meter,
+                **options,
             )
+        meter.input_tokens = meter.output_tokens = 0  # 커밋으로 기록됨 — 아래 실패가 다시 세지 않게
         await sink.flush()  # 커밋 뒤 — 제안 행이 보이는 상태에서 카드를 띄운다
         await sink.emit(
             {"type": "done", "messageId": answer_id, "proposalIds": outcome.proposal_ids}
@@ -113,15 +122,15 @@ async def run_ai_turn_task(
         return
     except AIServiceException:
         _log.warning("run_ai_turn.llm_failed", conversation_id=conversation_id, exc_info=True)
-        await _fail(sink, conversation_id, user_id, "AI_LLM_UNAVAILABLE")
+        await _fail(sink, conversation_id, user_id, "AI_LLM_UNAVAILABLE", meter)
         return
     except BaseAppException as e:
-        await _fail(sink, conversation_id, user_id, e.code)
+        await _fail(sink, conversation_id, user_id, e.code, meter)
         return
     except Exception:
         # 태스크 최상위 경계 — 무엇이 깨져도 FE 가 '진행 중'에 매달리지 않게 error 를 보낸다.
         _log.exception("run_ai_turn.failed", conversation_id=conversation_id)
-        await _fail(sink, conversation_id, user_id, "INTERNAL_ERROR")
+        await _fail(sink, conversation_id, user_id, "INTERNAL_ERROR", meter)
         return
     finally:
         await redis.aclose()
@@ -134,9 +143,27 @@ async def run_ai_turn_task(
             _log.exception("run_ai_turn.notify_failed", conversation_id=conversation_id)
 
 
-async def _fail(sink: CommitAwareSink, conversation_id: str, user_id: str, code: str) -> None:
-    """롤백된 차례의 제안은 버리고, 실패를 기록한 뒤 error 를 보낸다."""
+async def _fail(
+    sink: CommitAwareSink,
+    conversation_id: str,
+    user_id: str,
+    code: str,
+    meter: TokenMeter | None = None,
+) -> None:
+    """롤백된 차례의 제안은 버리고, 실패를 기록한 뒤 error 를 보낸다.
+
+    롤백으로 사라진 차례의 토큰은 따로(새 트랜잭션) 기록한다 — 요청 수는 POST 때 이미 셌다.
+    """
     sink.discard()
+    if meter is not None and (meter.input_tokens or meter.output_tokens):
+        try:
+            async with _get_container()() as request:
+                await (await request.get(AiUsageService)).record(
+                    user_id, meter.input_tokens, meter.output_tokens
+                )
+        except Exception:
+            # 토큰 기록 실패가 error 이벤트를 막지 않게 — 기록만.
+            _log.exception("run_ai_turn.record_tokens_failed", conversation_id=conversation_id)
     try:
         async with _get_container()() as request:
             await (await request.get(ConversationsUseCase)).record_failure(

@@ -54,6 +54,14 @@ class IAiUsageRepository(ABC):
         """그날 사용량에 더한다(행이 없으면 만든다)."""
         ...
 
+    @abstractmethod
+    async def reserve_request(self, user_id: str, date_key: str) -> tuple[int, int]:
+        """그날 요청 수를 원자적으로 1 올리고 (그날 요청 수, 그달 요청 수)를 돌려준다 — 올린 뒤 값.
+
+        그날 행을 잠그므로 같은 사용자의 동시 요청은 트랜잭션 커밋까지 줄을 선다.
+        """
+        ...
+
 
 class IConversationRepository(ABC):
     @abstractmethod

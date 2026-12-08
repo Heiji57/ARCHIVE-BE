@@ -11,6 +11,12 @@ class AiSuggestionActionInvalidException(BaseAppException):
     code = "AI_SUGGESTION_ACTION_INVALID"
 
 
+class AiSuggestionStaleException(BaseAppException):
+    """적용 뒤 사용자가 그 할 일을 또 고침(또는 지움) — 되돌리지 않는다. details [{todoId}]."""
+
+    code = "AI_SUGGESTION_STALE"
+
+
 class AiUsageLimitExceededException(BaseAppException):
     """사용자별 하루·한 달 AI 요청 상한 초과. details[0] 에 {scope, used, limit}."""
 

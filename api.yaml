@@ -492,7 +492,10 @@ paths:
     post:
       tags: [auth]
       summary: 프로필 사진 올리기
-      description: png/jpeg/webp, 2MB 이하. 서버가 256px 정사각형 webp 로 줄여 저장한다. 키는 사용자 id 가 드러나지 않는 임의 값.
+      description: |
+        png/jpeg/webp, 2MB 이하. 서버가 256px 정사각형 webp 로 줄여 저장한다. 키는 사용자 id 가 드러나지 않는 임의 값.
+        요청 본문 전체(멀티파트 포함)가 2MB+64KB 를 넘으면 본문을 파싱하기 전에(인증 확인보다도 먼저)
+        `413 AVATAR_TOO_LARGE` — Content-Length 가 넘으면 바로, chunked 전송이면 받은 양이 넘는 순간.
       requestBody:
         required: true
         content:
@@ -964,8 +967,10 @@ paths:
       tags: [todos]
       summary: 대시보드 통계 조회
       description: >
-        지정 범위의 Todo 상태 카운트·완료율·태그 분포 + 항상 이번 ISO주 7일 trend +
+        지정 범위의 Todo 상태 카운트·완료율·태그 분포 + 항상 이번 주 7일 trend +
         전체 이력 기반 회고 개수(retro_count)를 한 번에 반환한다. FE 대시보드 전용.
+        "이번 주"는 사용자 설정 주 시작 요일(`week_start` — 월 또는 일) 기준 7일이다
+        (ISO주 고정 아님).
       parameters:
         - in: query
           name: range
@@ -974,7 +979,8 @@ paths:
             enum: [today, week, month, all]
             default: today
           description: >
-            집계 범위. today = 오늘, week = 이번 ISO주(월~일), month = 이번 달,
+            집계 범위. today = 오늘, week = 이번 주(사용자 `week_start` 기준 7일 —
+            월~일 또는 일~토), month = 이번 달,
             all = 전체 기간(2000-01-01 ~ 오늘). all 은 "이미 쌓인" 개수이므로 상한이
             오늘이며, 아직 오지 않은 미래의 반복 Todo 발생은 세지 않는다.
         - in: query
@@ -1517,12 +1523,15 @@ paths:
       tags: [ai]
       summary: 추천 적용 되돌리기
       description: |
-        바뀐 필드를 이전 값으로 되돌리고 추천을 다시 보이게(`shown`) 한다. 적용이 남긴 학습 기록(옮김·시간 정함·끝냄)도
+        바뀐 필드를 이전 값으로 되돌리고 추천을 다시 보이게(`shown`) 한다.
+        적용 뒤 사용자가 그 할 일을 또 고쳤거나 지웠으면(바뀐 필드가 적용 직후 값과 다르면)
+        `409 AI_SUGGESTION_STALE`(details `[{todoId}]`) — 사용자 편집을 덮지 않고 추천은 `applied` 그대로(학습 기록도 그대로).
+        되돌리면 적용이 남긴 학습 기록(옮김·시간 정함·끝냄)도
         지운다 — 되돌린 변경은 학습에 세지 않는다. 학습에서 적용은 없던 일이 되고(적용한 상황·버튼·끝냄 보너스 모두),
         되돌림은 이유 없는 넘김만큼 가벼운 '안 받아들임' 으로 센다.
       parameters:
         - { name: suggestion_id, in: path, required: true, schema: { type: string } }
-      x-error-codes: [AI_SUGGESTION_NOT_FOUND, AI_SUGGESTION_ACTION_INVALID]
+      x-error-codes: [AI_SUGGESTION_NOT_FOUND, AI_SUGGESTION_ACTION_INVALID, AI_SUGGESTION_STALE]
       responses:
         "200":
           description: OK
@@ -1538,6 +1547,8 @@ paths:
           $ref: "#/components/responses/Unauthorized_401"
         "404":
           $ref: "#/components/responses/NotFound_404"
+        "409":
+          $ref: "#/components/responses/Conflict_409"
         "422": { $ref: "#/components/responses/ValidationError_422" }
 
   /ai/suggestions/{suggestion_id}/dismiss:
@@ -1600,6 +1611,7 @@ paths:
       description: |
         하루·한 달 AI 요청 수(사용자 tz). 상한은 env `AI_DAILY_REQUEST_LIMIT`(50)·`AI_MONTHLY_REQUEST_LIMIT`(1000).
         넘으면 대화 요청이 `429 AI_USAGE_LIMIT_EXCEEDED`. 규칙 기반 추천은 세지 않는다.
+        요청 수는 메시지를 보낼 때(`POST .../messages` 202) 센다 — 그 차례가 실패해도 한 번으로 남는다.
         `learning` 은 최근 30일 추천 반응 수와 비율(분모 0 이면 null). 학습을 끄면 새 기록이 없어 0 으로 줄어든다.
         반응은 추천마다 마지막 반응 하나로 센다 — 적용 → 되돌림이면 `undone` 만, 다시 적용하면 `applied` 만.
       responses:
@@ -1725,8 +1737,9 @@ paths:
       tags: [ai]
       summary: 메시지 보내기 (한 차례 실행, 202)
       description: |
-        사용량을 확인(넘으면 `429 AI_USAGE_LIMIT_EXCEEDED`)하고 사용자 메시지를 저장한 뒤
-        `worker.run_ai_turn`(ai_tasks 큐)에 맡긴다. 진행은 `GET .../stream` SSE 로 받는다.
+        사용량 한 번을 원자적으로 센 뒤(넘으면 `429 AI_USAGE_LIMIT_EXCEEDED` — 동시에 보내도 상한을 넘지 않음)
+        사용자 메시지를 저장하고
+        `worker.run_ai_turn`(ai_tasks 큐)에 맡긴다. 진행은 `GET .../stream?after={응답 data.id}` SSE 로 받는다.
         모델은 읽기 도구(`list_todos`, `list_events`, `list_commits`, `search_retros`, `get_settings`)를
         바로 쓰고, 바꾸는 일은 제안(`propose_todos`, `propose_moves`, `propose_retro_draft`)으로만 한다 —
         차례가 끝나도 데이터는 그대로다. 설정에서 끈 출처의 도구는 모델에게 넘기지 않는다.
@@ -1772,9 +1785,19 @@ paths:
         - `{type: delta, text}` 답 글자(조각)
         - `{type: done, messageId, proposalIds}` 끝 — 답이 커밋된 뒤 보낸다
         - `{type: error, code}` 실패(`AI_LLM_UNAVAILABLE`, `INTERNAL_ERROR`, `TIMEOUT` …)
-        먼저 구독한 뒤 상태를 본다 — 마지막 메시지가 이미 답이면 `done`(실패한 차례면 그 `error`)을
+        먼저 구독한 뒤 상태를 본다 — 차례가 이미 끝났으면 `done`(실패한 차례면 그 `error`)을
         한 번 보내고 닫는다. `proposal` 은 차례가 커밋된 뒤 `done` 직전에 모아 보낸다(유령 제안 방지).
         놓친 제안은 `GET /ai/conversations/{id}/proposals` 로 다시 읽는다. 최대 420초.
+        **`after` 를 넘기는 것을 권장** — POST 의 202 는 요청 커밋 전에 나가므로, 곧바로 연 스트림은 새
+        메시지를 아직 못 보고 이전 차례의 답을 마지막으로 본다. `after`(POST 가 돌려준 사용자 메시지 `id`)를
+        주면 그 메시지 **뒤의** 답만 끝으로 보고, 다른 답을 가리키는 `done` 은 넘긴다. 없으면 예전처럼
+        마지막 메시지가 답이면 끝(하위 호환).
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: 방금 보낸 사용자 메시지 id(`POST .../messages` 응답 `data.id`)
+          schema: { type: string, maxLength: 64 }
       x-error-codes: [AI_CONVERSATION_NOT_FOUND]
       responses:
         "200":
@@ -4835,6 +4858,7 @@ components:
         - `CALENDAR_NAME_DUPLICATE` — 같은 사용자 안에서 캘린더 이름 중복
         - `AI_PROPOSAL_ALREADY_APPLIED` — 이미 적용한 제안
         - `AI_PROPOSAL_STALE` — 적용 전에 대상 할 일이 바뀜. `details` 에 `[{key, todoId}]`
+        - `AI_SUGGESTION_STALE` — 추천을 적용한 뒤 사용자가 그 할 일을 또 고침(또는 지움) — 되돌리지 않음. `details` 에 `[{todoId}]`
         - `AI_PROPOSAL_STATE_INVALID` — 지금 상태에서 할 수 없는 동작(적용 안 한 제안 되돌리기, 넘긴 제안 적용 등)
       content:
         application/json:

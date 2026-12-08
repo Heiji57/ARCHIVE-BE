@@ -13,6 +13,16 @@ from app.settings.domain.models.user_settings import UserSettings
 from app.settings.domain.repositories.repository import IUserSettingsRepository
 from app.settings.infrastructure.persistence.models.user_settings_model import UserSettingsModel
 
+_SENT_FIELDS = frozenset(
+    {"last_due_reminder_date", "last_day_end_reminder_date", "last_weekly_email_date"}
+)
+
+
+def _sent_column(field: str):  # type: ignore[no-untyped-def]
+    if field not in _SENT_FIELDS:
+        raise ValueError(f"sent field must be one of {sorted(_SENT_FIELDS)}")
+    return getattr(UserSettingsModel, field)
+
 
 class UserSettingsRepository(IUserSettingsRepository):
     def __init__(self, session: AsyncSession) -> None:
@@ -31,14 +41,26 @@ class UserSettingsRepository(IUserSettingsRepository):
         await self._session.flush()
         return self._to_entity(merged)
 
-    async def mark_sent(self, user_id: str, **sent_dates: date) -> None:
-        allowed = {"last_due_reminder_date", "last_day_end_reminder_date", "last_weekly_email_date"}
-        if not sent_dates or set(sent_dates) - allowed:
-            raise ValueError(f"mark_sent accepts only {sorted(allowed)}")
+    async def claim_sent(self, user_id: str, field: str, day: date) -> bool:
+        column = _sent_column(field)
+        # 조건부 UPDATE — 겹친 작업은 행 잠금에서 기다렸다가 WHERE 를 다시 보고 0행이 된다.
+        result = await self._session.execute(
+            update(UserSettingsModel)
+            .where(UserSettingsModel.user_id == user_id, column.is_distinct_from(day))
+            .values({field: day})
+            .execution_options(synchronize_session=False)
+        )
+        return bool(result.rowcount == 1)  # type: ignore[attr-defined]
+
+    async def release_sent(
+        self, user_id: str, field: str, day: date, previous: date | None
+    ) -> None:
+        column = _sent_column(field)
         await self._session.execute(
             update(UserSettingsModel)
-            .where(UserSettingsModel.user_id == user_id)
-            .values(**sent_dates)
+            .where(UserSettingsModel.user_id == user_id, column == day)
+            .values({field: previous})
+            .execution_options(synchronize_session=False)
         )
 
     def _to_model(self, entity: UserSettings) -> UserSettingsModel:

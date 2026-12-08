@@ -1,10 +1,10 @@
 """AI 설정·기억·예약(5c) — 설정 병합, 대화에 넘길 값, 상한, 예약 실행 시각, 대화 기록 정리."""
 
-import os
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
+from _testdb import require_test_db_url
 from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -73,16 +73,12 @@ def test_settings_patch_rejects_unknown_tool_and_retention():
 
 # ── DB ───────────────────────────────────────────────────────────────────────
 
-_TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://ADMIN:heijiADMIN20090220!@localhost:5437/archive",
-)
 _USER = "usr_redesign_aiset"
 
 
 @pytest.fixture
 async def factory():
-    engine = create_async_engine(_TEST_DB_URL)
+    engine = create_async_engine(require_test_db_url())
     f = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with f.begin() as s:

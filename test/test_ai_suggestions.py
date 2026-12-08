@@ -6,11 +6,11 @@
 - 적용은 할 일 수정 규칙으로, 되돌리기는 바뀐 필드의 이전 값으로. 넘긴 추천은 다시 안 나온다.
 """
 
-import os
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
+from _testdb import require_test_db_url
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -26,6 +26,7 @@ from app.ai.application.use_cases.suggestions import (
 from app.ai.application.use_cases.usage import AiUsageService
 from app.ai.domain.exceptions.exceptions import (
     AiSuggestionActionInvalidException,
+    AiSuggestionStaleException,
     AiUsageLimitExceededException,
 )
 from app.ai.domain.models.snapshots import TodoSnapshot
@@ -113,10 +114,6 @@ def test_commit_match():
 
 # ── DB 흐름 ─────────────────────────────────────────────────────────────────
 
-_TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://ADMIN:heijiADMIN20090220!@localhost:5437/archive",
-)
 _USER = "usr_redesign_ai"
 
 
@@ -132,7 +129,7 @@ class _Queue:
 
 @pytest.fixture
 async def factory():
-    engine = create_async_engine(_TEST_DB_URL)
+    engine = create_async_engine(require_test_db_url())
     f = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with f.begin() as s:
@@ -227,17 +224,23 @@ async def test_suggest_apply_undo_dismiss(factory):
 async def test_usage_quota(factory):
     async with factory.begin() as s:
         usage = AiUsageService(AiUsageRepository(s), UserRepository(s), day_limit=2, month_limit=3)
+        # 요청 수는 reserve 가 세고, record 는 토큰만 더한다
+        await usage.reserve(_USER, now=_NOW)
+        await usage.reserve(_USER, now=_NOW)
         await usage.record(_USER, 10, 20, now=_NOW)
-        await usage.record(_USER, 5, 5, now=_NOW)
         report = await usage.report(_USER, now=_NOW)
         assert (report.day_used, report.month_used) == (2, 2)
         with pytest.raises(AiUsageLimitExceededException) as ei:
             await usage.check(_USER, now=_NOW)
         assert ei.value.details == [{"scope": "day", "used": 2, "limit": 2}]
-        # 다음 날은 하루 상한이 풀리지만 한 달 상한(3)이 남는다
-        await usage.record(_USER, 1, 1, now=_NOW + timedelta(days=1))
         with pytest.raises(AiUsageLimitExceededException) as ei:
-            await usage.check(_USER, now=_NOW + timedelta(days=2))
+            await usage.reserve(_USER, now=_NOW)
+        assert ei.value.details == [{"scope": "day", "used": 2, "limit": 2}]
+        assert (await usage.report(_USER, now=_NOW)).day_used == 2  # 거절은 세지 않는다
+        # 다음 날은 하루 상한이 풀리지만 한 달 상한(3)이 남는다
+        await usage.reserve(_USER, now=_NOW + timedelta(days=1))
+        with pytest.raises(AiUsageLimitExceededException) as ei:
+            await usage.reserve(_USER, now=_NOW + timedelta(days=2))
         assert ei.value.details[0]["scope"] == "month"
 
 
@@ -268,3 +271,29 @@ async def test_free_slot_in_the_past_is_not_applied(factory):
             await ApplySuggestionUseCase(_svc(s)).execute(
                 _USER, free.id, 0, now=_NOW + timedelta(hours=5)
             )
+
+
+async def test_undo_does_not_overwrite_edits_made_after_apply(factory):
+    day = date(2026, 11, 16)
+    async with factory.begin() as s:
+        got = await GetSuggestionsUseCase(_svc(s)).execute(_USER, day, now=_NOW)
+        overdue = next(g for g in got if g.kind == "overdue")
+        applied = await ApplySuggestionUseCase(_svc(s)).execute(_USER, overdue.id, 0)
+        assert applied.applied["after"]["date_key"] == "2026-11-16"
+        # 적용 뒤 사용자가 그 할 일을 또 옮겼다 — 되돌리기는 그 편집을 덮지 않는다
+        await s.execute(text("UPDATE todos SET date_key='2026-11-20' WHERE id='todo_ai_late'"))
+        with pytest.raises(AiSuggestionStaleException) as ei:
+            await UndoSuggestionUseCase(_svc(s)).execute(_USER, applied.id)
+        assert ei.value.details == [{"todoId": "todo_ai_late"}]
+        assert (await TodoRepository(s).find_by_id("todo_ai_late", _USER)).date_key == "2026-11-20"
+        # 적용 직후 값으로 돌아와 있으면 되돌릴 수 있다
+        await s.execute(text("UPDATE todos SET date_key='2026-11-16' WHERE id='todo_ai_late'"))
+        undone = await UndoSuggestionUseCase(_svc(s)).execute(_USER, applied.id)
+        assert undone.status == "shown"
+        assert (await TodoRepository(s).find_by_id("todo_ai_late", _USER)).date_key == "2026-11-10"
+
+
+def test_suggestion_stale_maps_to_409():
+    from app.shared.infrastructure.errors.handler import to_http_response
+
+    assert to_http_response(AiSuggestionStaleException()).status_code == 409

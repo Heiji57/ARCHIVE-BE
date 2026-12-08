@@ -3,7 +3,7 @@ import re
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import delete, func, or_, select, text, update
+from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -295,10 +295,15 @@ class TodoRepository(ITodoRepository):
         )
 
     async def purge(self, id: str, user_id: str) -> list[str]:
+        # 휴지통 목록·되살리기와 같이 일반 할 일·시리즈 base 만 — 예외 row id 로 시리즈의 한 회차만
+        # 영구 삭제하지 못하게(그 회차가 되살린 시리즈에서 원래 회차로 돌아온다).
         result = await self._session.execute(
             delete(TodoModel)
             .where(
-                self._series_or_self(id),
+                or_(
+                    and_(TodoModel.id == id, TodoModel.series_id.is_(None)),
+                    TodoModel.series_id == id,
+                ),
                 TodoModel.user_id == user_id,
                 TodoModel.deleted_at.is_not(None),
             )
@@ -436,6 +441,22 @@ class TodoRepository(ITodoRepository):
             ),
             {"id": todo_id, "user_id": user_id},
         )
+
+    async def relink_series_exceptions(
+        self, series_id: str, user_id: str, master_google_event_id: str
+    ) -> list[Todo]:
+        result = await self._session.execute(
+            text(
+                "UPDATE todos SET master_google_event_id=:gid, google_event_id=NULL,"
+                " calendar_push_status=CASE WHEN status='cancelled' THEN NULL ELSE 'pending' END,"
+                " push_intent=CASE WHEN status='cancelled' THEN NULL ELSE 'push' END,"
+                " push_retry_count=0, sync_attempt_id=NULL, push_started_at=NULL"
+                " WHERE series_id=:series_id AND user_id=:user_id AND deleted_at IS NULL"
+                f" RETURNING {_TODO_RETURNING}"
+            ),
+            {"series_id": series_id, "user_id": user_id, "gid": master_google_event_id},
+        )
+        return [self._row_to_entity(row) for row in result.all()]
 
     async def mark_for_delete(self, todo_id: str, user_id: str) -> None:
         await self._session.execute(
