@@ -1164,6 +1164,7 @@ def run_migrations_online() -> None:
 - 마이그레이션 파일은 `--autogenerate`로 생성합니다.
 - 트리거 등 자동 감지 불가 DDL은 수동으로 `op.execute()` 추가 후 주석으로 이유를 명시합니다.
 - `downgrade()` 함수는 항상 작성합니다.
+- downgrade 가 데이터 의미를 바꾸면(지운 행이 되살아남, 좁힌 유니크가 다시 넓어져 충돌) 조용히 진행하지 않는다 — 해당 행이 있으면 이유와 함께 멈추고, 영구 삭제 같은 파괴적 정리는 `-x` 동의가 있을 때만 한다. 예: 047(soft delete) 은 휴지통·지운 계정 행이 있으면 멈추고, `alembic -x purge_soft_deleted=true downgrade 046` 이면 그 행(과 FK 없는 청크·임베딩·주제)을 지운 뒤 내린다.
 
 ### 테이블 네이밍
 
