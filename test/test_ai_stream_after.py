@@ -121,10 +121,27 @@ def test_finished_answer_skips_answer_of_an_overlapping_turn():
 
 async def test_stream_ignores_terminal_events_of_other_turns(monkeypatch):
     events = [
+        {"type": "delta", "text": "이전 차례 답", "replyTo": "msg_u1"},
+        {"type": "proposal", "proposal": {"id": "prop_1"}, "replyTo": "msg_u1"},
         {"type": "done", "messageId": "msg_a1", "proposalIds": [], "replyTo": "msg_u1"},
         {"type": "error", "code": "AI_LLM_UNAVAILABLE", "replyTo": "msg_u1"},
-        {"type": "step", "text": "확인하고 있어요"},
+        {"type": "step", "text": "확인하고 있어요", "replyTo": "msg_u2"},
         {"type": "done", "messageId": "msg_a2", "proposalIds": [], "replyTo": "msg_u2"},
     ]
     got = await _stream(monkeypatch, events, after="msg_u2")
-    assert got == events[2:]
+    assert got == events[4:]
+
+
+async def test_redis_sink_tags_every_event_with_reply_to():
+    from app.ai.infrastructure.events import RedisEventSink
+
+    published: list[dict] = []
+
+    class _R:
+        async def publish(self, channel, data):
+            published.append(json.loads(data))
+
+    sink = RedisEventSink(_R(), "conv_1", reply_to="msg_u2")  # type: ignore[arg-type]
+    await sink.emit({"type": "step", "text": "x"})
+    await sink.emit({"type": "done", "messageId": "msg_a2", "replyTo": "msg_u2"})
+    assert [e["replyTo"] for e in published] == ["msg_u2", "msg_u2"]

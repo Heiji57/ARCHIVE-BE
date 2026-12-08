@@ -67,6 +67,13 @@ async def build_export_task(self: Any, export_id: str) -> None:
     if job.status != "pending":
         return
     structlog.contextvars.bind_contextvars(user_id=job.user_id)
+    if job.is_stuck(datetime.now(UTC)):
+        # 큐가 밀려 1시간 넘게 기다렸다 — 조회는 이미 failed 로 보여 줬다(FE 가 실패로 끝냈을 수
+        # 있다). 뒤늦게 ready 로 바뀌지 않게 failed 로 닫는다.
+        _log.warning("export.stuck_before_build", export_id=export_id)
+        async with factory.begin() as session:
+            await ExportRepository(session).save(replace(job, status="failed"))
+        return
     key = f"{job.id}.zip"
     storage: ExportStorage | None = None
     try:
@@ -83,7 +90,16 @@ async def build_export_task(self: Any, export_id: str) -> None:
             job, status="ready", file_key=key, ready_at=now, expires_at=now + EXPORT_FILE_RETENTION
         )
         async with factory.begin() as session:
-            await ExportRepository(session).save(ready)
+            repo = ExportRepository(session)
+            # 만드는 사이 새 요청이 멈춘 작업으로 닫았거나(failed) 1시간을 넘겼으면 ready 로 덮지
+            # 않는다 — 조회가 이미 failed 로 보여 준 작업이 뒤늦게 ready 가 되지 않게.
+            current = await repo.get(job.id)
+            late = current is None or current.status != "pending" or current.is_stuck(now)
+            if late:
+                if current is not None and current.status == "pending":
+                    await repo.save(replace(current, status="failed"))
+            else:
+                await repo.save(ready)
     except Exception:
         # 태스크 최상위 경계 — failed 로 닫는다(pending 으로 남으면 새 요청을 막는다). 올린 뒤
         # ready 저장이 실패했으면 파일을 가리키는 행이 없어 정리되지 않으니 여기서 지운다.
@@ -93,7 +109,10 @@ async def build_export_task(self: Any, export_id: str) -> None:
         async with factory.begin() as session:
             await ExportRepository(session).save(replace(job, status="failed"))
         return
-
+    if late:
+        _log.warning("export.finished_too_late", export_id=export_id)
+        await _discard(storage, key)
+        return
     try:
         await _notify_ready(job.user_id, job.id)
     except Exception:

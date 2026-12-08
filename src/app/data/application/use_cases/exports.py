@@ -12,7 +12,6 @@ from app.data.domain.exceptions.exceptions import (
 )
 from app.data.domain.models.export import (
     EXPORT_DAILY_LIMIT,
-    EXPORT_STUCK_AFTER,
     ExportFormat,
     ExportJob,
     ExportScope,
@@ -37,7 +36,7 @@ class RequestExportUseCase:
     ) -> ExportJob:
         now = now or datetime.now(UTC)
         pending = await self._repo.find_pending(user_id)
-        if pending is not None and not _is_stuck(pending, now):
+        if pending is not None and not pending.is_stuck(now):
             raise ExportInProgressException()
         # 한도는 멈춘 작업을 닫기 전에 본다 — 에러 응답은 요청 트랜잭션을 롤백하므로(develop.md
         # §16) 닫은 뒤 429 를 던지면 닫기도 사라진다. 멈춘 작업은 조회 때도 실패로 보인다(_check).
@@ -91,17 +90,13 @@ def _local_date(at: datetime, tz: str) -> date:
         return at.astimezone(UTC).date()
 
 
-def _is_stuck(job: ExportJob, now: datetime) -> bool:
-    return job.status == "pending" and now - job.created_at >= EXPORT_STUCK_AFTER
-
-
 def _check(job: ExportJob | None, now: datetime | None) -> ExportJob:
     if job is None:
         raise ExportNotFoundException()
     now = now or datetime.now(UTC)
     if job.is_expired(now):
         raise ExportExpiredException()
-    if _is_stuck(job, now):
+    if job.is_stuck(now):
         # 워커가 죽어 멈춘 작업 — 다음 요청이 닫기 전에도 '진행 중' 으로 보이지 않게(읽기만).
         return replace(job, status="failed")
     return job

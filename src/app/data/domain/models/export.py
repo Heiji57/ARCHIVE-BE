@@ -27,3 +27,7 @@ class ExportJob:
 
     def is_expired(self, now: datetime) -> bool:
         return self.expires_at is not None and now >= self.expires_at
+
+    def is_stuck(self, now: datetime) -> bool:
+        """오래 pending — 워커가 죽은 것으로 본다(조회는 failed 로 보이고 워커도 만들지 않는다)."""
+        return self.status == "pending" and now - self.created_at >= EXPORT_STUCK_AFTER
