@@ -63,16 +63,24 @@ class ConversationsUseCase:
         await _owned(self._repo, user_id, conversation_id)
         return await self._repo.list_messages(conversation_id)
 
-    async def record_failure(self, user_id: str, conversation_id: str, code: str) -> None:
-        """실패한 차례를 기록한다 — 늦게 구독한 SSE 가 시간 초과 대신 실제 오류를 받게."""
+    async def record_failure(
+        self, user_id: str, conversation_id: str, code: str, reply_to: str | None = None
+    ) -> None:
+        """실패한 차례를 기록한다 — 늦게 구독한 SSE 가 시간 초과 대신 실제 오류를 받게.
+
+        `reply_to` 는 그 차례를 시작한 사용자 메시지 id — SSE 가 `after` 로 자기 차례를 가린다.
+        """
         await _owned(self._repo, user_id, conversation_id)
+        context: dict[str, Any] = {"error": code}
+        if reply_to:
+            context["replyTo"] = reply_to
         await self._repo.add_message(
             ChatMessage(
                 id=generate_id("msg"),
                 conversation_id=conversation_id,
                 role="assistant",
                 content="",
-                context={"error": code},
+                context=context,
                 created_at=datetime.now(UTC),
             )
         )
@@ -184,9 +192,12 @@ class RunAiTurnUseCase:
                 role="assistant",
                 content=outcome.text,
                 tool_calls=outcome.tool_log,
+                # 이 차례를 시작한 사용자 메시지 — 차례가 겹쳐도 SSE `after` 가 자기 답을 찾게.
+                context={"replyTo": expect_message_id} if expect_message_id else None,
                 created_at=datetime.now(UTC),
             )
         )
-        await self._repo.save(replace(conversation, updated_at=message.created_at))
+        # 잠금 순서를 POST 와 맞춘다(사용량 행 → 대화 행) — 반대면 POST 의 reserve 와 교착.
         await self._usage.record(user_id, outcome.input_tokens, outcome.output_tokens)
+        await self._repo.save(replace(conversation, updated_at=message.created_at))
         return outcome, message.id

@@ -1706,14 +1706,16 @@ paths:
         - `{type: step, text}` 진행 문장("내일 일정을 확인하고 있어요")
         - `{type: proposal, proposal}` 제안 하나(AiProposalResponse 모양 — 다시 조회할 필요 없음)
         - `{type: delta, text}` 답 글자(조각)
-        - `{type: done, messageId, proposalIds}` 끝 — 답이 커밋된 뒤 보낸다
-        - `{type: error, code}` 실패(`AI_LLM_UNAVAILABLE`, `INTERNAL_ERROR`, `TIMEOUT` …)
+        - `{type: done, messageId, proposalIds, replyTo}` 끝 — 답이 커밋된 뒤 보낸다
+        - `{type: error, code, replyTo}` 실패(`AI_LLM_UNAVAILABLE`, `INTERNAL_ERROR`, `TIMEOUT` …)
+        `replyTo` 는 그 차례를 시작한 사용자 메시지 id(`TIMEOUT` 에는 없음).
         먼저 구독한 뒤 상태를 본다 — 차례가 이미 끝났으면 `done`(실패한 차례면 그 `error`)을
         한 번 보내고 닫는다. `proposal` 은 차례가 커밋된 뒤 `done` 직전에 모아 보낸다(유령 제안 방지).
         놓친 제안은 `GET /ai/conversations/{id}/proposals` 로 다시 읽는다. 최대 420초.
         **`after` 를 넘기는 것을 권장** — POST 의 202 는 요청 커밋 전에 나가므로, 곧바로 연 스트림은 새
         메시지를 아직 못 보고 이전 차례의 답을 마지막으로 본다. `after`(POST 가 돌려준 사용자 메시지 `id`)를
-        주면 그 메시지 **뒤의** 답만 끝으로 보고, 다른 답을 가리키는 `done` 은 넘긴다. 없으면 예전처럼
+        주면 그 메시지에 대한 답(`replyTo` 가 같은 답)만 끝으로 보고, 다른 차례의 `done`·`error` 는 넘긴다 —
+        이전 차례가 끝나기 전에 다음 메시지를 보내 차례가 겹쳐도 이전 차례의 끝으로 닫히지 않는다. 없으면 예전처럼
         마지막 메시지가 답이면 끝(하위 호환).
       parameters:
         - name: after

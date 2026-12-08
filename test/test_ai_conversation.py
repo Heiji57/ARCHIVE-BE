@@ -419,3 +419,70 @@ async def test_virtual_slot_already_edited_makes_move_stale(factory):
         await _todo_port(s).apply_patch(_USER, slot, {"date_key": "2026-11-20"})
         with pytest.raises(AiProposalStaleException):
             await _proposals(s).apply(_USER, outcome.proposal_ids[0], None)
+
+
+class _SaveHookRepo(ConversationRepository):
+    """대화 행을 저장한 직후 `hook` 을 돌린다 — 워커가 대화 행을 잠근 순간을 재현한다."""
+
+    def __init__(self, session, hook) -> None:
+        super().__init__(session)
+        self._hook = hook
+
+    async def save(self, conversation):
+        saved = await super().save(conversation)
+        await self._session.flush()  # merge 는 미뤄진다 — 여기서 UPDATE 로 행을 잠근다
+        await self._hook()
+        return saved
+
+
+async def test_turn_and_concurrent_post_do_not_deadlock(factory):
+    """워커가 차례를 마무리하는 사이 같은 대화에 메시지를 보내도 교착하지 않는다.
+
+    POST 는 사용량 행 → 대화 행 순으로 잠근다. 워커가 반대 순서(대화 행 → 사용량 행)면
+    둘이 서로를 기다려 DeadlockDetectedError 가 났다.
+    """
+    import asyncio
+
+    async with factory.begin() as s:
+        conv = await ConversationsUseCase(ConversationRepository(s)).create(_USER)
+        msg = await PostMessageUseCase(ConversationRepository(s), _usage(s)).execute(
+            _USER, conv.id, "첫 메시지", None
+        )
+
+    async def post_second() -> str:
+        async with factory.begin() as s:
+            m = await PostMessageUseCase(ConversationRepository(s), _usage(s)).execute(
+                _USER, conv.id, "두 번째", None
+            )
+            return m.id
+
+    post_task: asyncio.Task | None = None
+
+    async def start_post_while_holding_conversation() -> None:
+        nonlocal post_task
+        post_task = asyncio.create_task(post_second())
+        await asyncio.sleep(0.5)  # POST 가 잠금을 잡을 시간
+
+    async with factory.begin() as s:
+        uc = RunAiTurnUseCase(
+            _SaveHookRepo(s, start_post_while_holding_conversation),
+            ProposalRepository(s),
+            _todo_port(s),
+            _NoCommits(),
+            _retro_port(s),
+            _ScriptedModel([ModelTurn(text="네", input_tokens=10, output_tokens=5)]),
+            _usage(s),
+            UserSettingsRepository(s),
+            UserRepository(s),
+        )
+        _, answer_id = await asyncio.wait_for(
+            uc.execute(_USER, conv.id, _Sink(), expect_message_id=msg.id), timeout=10
+        )
+    assert post_task is not None
+    second_id = await asyncio.wait_for(post_task, timeout=10)
+
+    async with factory() as s:
+        messages = await ConversationRepository(s).list_messages(conv.id)
+    answer = next(m for m in messages if m.id == answer_id)
+    assert answer.context == {"replyTo": msg.id}
+    assert any(m.id == second_id for m in messages)
