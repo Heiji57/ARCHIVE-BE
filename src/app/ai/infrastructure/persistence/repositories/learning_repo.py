@@ -52,6 +52,17 @@ class BehaviorRepository(IBehaviorRepository):
             stmt = stmt.where(AiBehaviorEventModel.todo_id.in_(todo_ids))
         await self._session.execute(stmt)
 
+    async def delete_done(self, user_id: str, todo_id: str, day: str) -> None:
+        await self._session.execute(
+            delete(AiBehaviorEventModel).where(
+                AiBehaviorEventModel.user_id == user_id,
+                AiBehaviorEventModel.type == "todo_done",
+                AiBehaviorEventModel.todo_id == todo_id,
+                AiBehaviorEventModel.data["day"].astext == day,
+                AiBehaviorEventModel.data["source"].astext.is_(None),
+            )
+        )
+
     async def list_events_since(self, user_id: str, since: datetime) -> list[BehaviorEvent]:
         result = await self._session.execute(
             select(AiBehaviorEventModel)

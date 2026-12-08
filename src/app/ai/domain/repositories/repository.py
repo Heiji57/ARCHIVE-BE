@@ -172,6 +172,11 @@ class IBehaviorRepository(ABC):
         ...
 
     @abstractmethod
+    async def delete_done(self, user_id: str, todo_id: str, day: str) -> None:
+        """그 할 일의 그날(`data.day`) 출처 없는 끝냄 기록을 지운다 — 다시 열었을 때."""
+        ...
+
+    @abstractmethod
     async def list_events_since(self, user_id: str, since: datetime) -> list[BehaviorEvent]:
         """오래된 순."""
         ...

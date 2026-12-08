@@ -8,6 +8,7 @@
   기록은 다음에 서명이 달라 다시 계산된다(놓치지 않음). 기록을 남길 때 캐시 행을 건드리지 않아
   동시 요청끼리 행 잠금·교착이 없다. `_MAX_AGE` 가 지나도 다시 계산한다.
 - 추천·제안 적용이 바꾼 할 일 기록에는 `source` 를 붙이고, 되돌리면 그 기록을 지운다.
+- 끝낸 할 일을 다시 열면 그날 직접 끝낸 기록을 지운다(실수로 눌렀다 푼 것은 세지 않는다).
 """
 
 from dataclasses import dataclass
@@ -133,6 +134,10 @@ class LearningService:
         """
         if not await self.enabled(user_id):
             return
+        if before.status == "done" and after.status != "done":
+            # 다시 열었다 — 그날 직접 끝낸 기록은 없던 일로(실수로 눌렀다 푼 것은 세지 않고, 여러 번
+            # 눌러도 한 번). 추천·제안 적용이 남긴 끝냄은 그 적용을 되돌릴 때 지운다.
+            await self._repo.delete_done(user_id, after.id, at.day)
         tag = after.tag
         origin = {"source": source} if source else {}
         minutes = (

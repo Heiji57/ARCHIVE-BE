@@ -5,6 +5,7 @@
 """
 
 import os
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -817,3 +818,37 @@ async def test_acting_on_one_suggestion_keeps_others_in_same_slot(factory, monke
         am = await learning.model(_USER, _LOCAL_NOW + timedelta(minutes=10))
         pm = await learning.model(_USER, _LOCAL_NOW + timedelta(hours=3))
     assert pm.accept["overdue"].neg > am.accept["overdue"].neg
+
+
+async def test_reopen_forgets_same_day_done(factory):
+    """실수로 끝냄을 눌렀다 풀면 그날 끝냄 기록을 지운다 — 여러 번 눌렀다 풀어도 한 번."""
+    open_ = TodoSnapshot(id="todo_lr_free", title="x", date_key="2026-11-16",
+                         status="not-start", tags=("공부",))
+    done = replace(open_, status="done")
+    async with factory.begin() as s:
+        repo = BehaviorRepository(s)
+        await repo.add_event(_USER, BehaviorEvent(  # 어제 끝낸 기록 — 남는다
+            "todo_done", _NOW - timedelta(days=1), "todo_lr_free",
+            {"hour": 9, "day": "2026-11-15"}))
+        await repo.add_event(_USER, BehaviorEvent(  # 추천 적용이 남긴 기록 — 되돌리기가 맡는다
+            "todo_done", _NOW, "todo_lr_free",
+            {"hour": 9, "day": "2026-11-16", "source": "suggestion:s1"}))
+        learning = LearningService(repo, AiSettingsRepository(s))
+        at = event_context(_SEOUL, _NOW)
+        for _ in range(3):
+            await learning.todo_changed(_USER, open_, done, at)
+            await learning.todo_changed(_USER, done, open_, at)
+        await learning.todo_changed(_USER, open_, done, at)
+    async with factory.begin() as s:
+        rows = await s.execute(
+            text(
+                "SELECT data->>'day', data->>'source' FROM ai_behavior_events"
+                " WHERE user_id = :u AND type = 'todo_done' ORDER BY created_at, id"
+            ),
+            {"u": _USER},
+        )
+        assert sorted((r[0], r[1] or "") for r in rows) == [
+            ("2026-11-15", ""),
+            ("2026-11-16", ""),
+            ("2026-11-16", "suggestion:s1"),
+        ]
