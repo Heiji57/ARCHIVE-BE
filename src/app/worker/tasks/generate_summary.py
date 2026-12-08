@@ -72,7 +72,7 @@ class SummaryRowNotYetVisibleError(Exception):
 
     라우터는 BackgroundTasks 로 커밋 이후 enqueue 되도록 시도하지만, 이 스택
     (dishka `ContainerMiddleware` + Starlette)에서 BackgroundTasks 는 응답 전송
-    직후 실행되고 요청 스코프 세션 커밋(`factory.begin()` 종료)은 그보다도 나중이라
+    직후 실행되고 요청 스코프 세션 커밋(`HttpSessionProvider` — 응답 상태가 2xx/3xx 면 커밋)은 그보다도 나중이라
     "커밋 후 실행"을 프레임워크만으로 보장할 방법이 없다. 그래서 순서 보장 대신
     워커가 짧게 재시도해서 흡수한다.
 

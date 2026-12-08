@@ -2753,8 +2753,8 @@ paths:
           name: periodStart
           schema: { type: string, format: date }
           description: |
-            생략 시 직전 기간 자동 계산 (지난 주 월~일 / 지난 달 / 작년).
-            지정 시 해당 기간의 시작일 (월요일/1일/1월1일).
+            생략 시 직전 기간 자동 계산 (지난 주 — 사용자 `week_start` 기준 월~일 또는 일~토 / 지난 달 / 작년).
+            지정 시 해당 기간의 시작일 (주 시작 요일/1일/1월1일).
         - in: query
           name: force
           schema: { type: boolean, default: false }
@@ -5787,7 +5787,7 @@ components:
         weekly_trend:
           type: array
           items: { $ref: "#/components/schemas/WeeklyTrendDay" }
-          description: "항상 이번 ISO주 월~일 7칸 (range 와 무관). 완료(completed_at) 기준."
+          description: "항상 사용자 주 시작 요일(`week_start`) 기준 이번 주 7칸 — 월~일 또는 일~토 (range 와 무관). 완료(completed_at) 기준."
         tag_distribution:
           type: array
           items: { $ref: "#/components/schemas/TagCount" }
