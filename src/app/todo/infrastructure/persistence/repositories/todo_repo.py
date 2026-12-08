@@ -3,7 +3,7 @@ import re
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import delete, func, or_, select, text, update
+from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -295,10 +295,15 @@ class TodoRepository(ITodoRepository):
         )
 
     async def purge(self, id: str, user_id: str) -> list[str]:
+        # 휴지통 목록·되살리기와 같이 일반 할 일·시리즈 base 만 — 예외 row id 로 시리즈의 한 회차만
+        # 영구 삭제하지 못하게(그 회차가 되살린 시리즈에서 원래 회차로 돌아온다).
         result = await self._session.execute(
             delete(TodoModel)
             .where(
-                self._series_or_self(id),
+                or_(
+                    and_(TodoModel.id == id, TodoModel.series_id.is_(None)),
+                    TodoModel.series_id == id,
+                ),
                 TodoModel.user_id == user_id,
                 TodoModel.deleted_at.is_not(None),
             )

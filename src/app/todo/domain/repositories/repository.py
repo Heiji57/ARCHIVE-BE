@@ -124,7 +124,7 @@ class ITodoRepository(ABC):
 
     @abstractmethod
     async def purge(self, id: str, user_id: str) -> list[str]:
-        """영구 삭제 — 지운 row id(시리즈면 예외 row 까지)."""
+        """영구 삭제 — 지운 row id(시리즈면 예외 row 까지). 일반 할 일·시리즈 base id 만 받는다."""
         ...
 
     @abstractmethod

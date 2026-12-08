@@ -189,6 +189,32 @@ async def test_series_trashed_and_restored_together_with_calendar_reset(factory)
         assert len(await repo.find_all_exceptions("todo_tr_base", _A)) == 1
 
 
+async def test_exception_row_of_trashed_series_cannot_be_purged_alone(factory):
+    rule = '{"unit": "day", "interval": 1}'
+    async with factory.begin() as s:
+        await _todo(s, "todo_tr_pb", rule=rule)
+        await _todo(
+            s,
+            "todo_tr_pe",
+            series_id="todo_tr_pb",
+            original_date_key="2026-11-17",
+            date_key="2026-11-17",
+        )
+        repo = TodoRepository(s)
+        await DeleteTodoUseCase(repo).execute("todo_tr_pb", _A, "all")
+        with pytest.raises(TrashItemNotFoundException):
+            await _trash(s).purge(_A, "todo", "todo_tr_pe")
+        await _trash(s).restore(_A, "todo", "todo_tr_pb")
+        assert len(await repo.find_all_exceptions("todo_tr_pb", _A)) == 1  # 회차가 그대로
+        # base 로는 시리즈 전체가 영구 삭제된다
+        await DeleteTodoUseCase(repo).execute("todo_tr_pb", _A, "all")
+        await _trash(s).purge(_A, "todo", "todo_tr_pb")
+        left = await s.scalar(
+            text("SELECT count(*) FROM todos WHERE id IN ('todo_tr_pb', 'todo_tr_pe')")
+        )
+        assert left == 0
+
+
 async def test_entry_trash_hides_chunks_restore_conflict_and_purge(factory):
     async with factory.begin() as s:
         await _entry(s, "ent_tr_1")
