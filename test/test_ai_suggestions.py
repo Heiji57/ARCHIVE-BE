@@ -6,11 +6,11 @@
 - 적용은 할 일 수정 규칙으로, 되돌리기는 바뀐 필드의 이전 값으로. 넘긴 추천은 다시 안 나온다.
 """
 
-import os
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
+from _testdb import require_test_db_url
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -103,10 +103,6 @@ def test_commit_match():
 
 # ── DB 흐름 ─────────────────────────────────────────────────────────────────
 
-_TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://ADMIN:heijiADMIN20090220!@localhost:5437/archive",
-)
 _USER = "usr_redesign_ai"
 
 
@@ -122,7 +118,7 @@ class _Queue:
 
 @pytest.fixture
 async def factory():
-    engine = create_async_engine(_TEST_DB_URL)
+    engine = create_async_engine(require_test_db_url())
     f = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with f.begin() as s:

@@ -7,10 +7,10 @@
 - 영구 삭제는 청크·임베딩까지. 다른 사용자 것은 건드리지 못한다.
 """
 
-import os
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from _testdb import require_test_db_url
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -38,10 +38,6 @@ from app.topic.infrastructure.persistence.repositories.chunk_repo import (
     TodoEmbeddingRepository,
 )
 
-_TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://ADMIN:heijiADMIN20090220!@localhost:5437/archive",
-)
 _A, _B = "usr_redesign_trash_a", "usr_redesign_trash_b"
 _VEC = "[" + ",".join(["0.1"] * 768) + "]"
 
@@ -59,7 +55,7 @@ class _Settings:
 
 @pytest.fixture
 async def factory():
-    engine = create_async_engine(_TEST_DB_URL)
+    engine = create_async_engine(require_test_db_url())
     f = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with f.begin() as s:

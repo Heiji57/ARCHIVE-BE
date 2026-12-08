@@ -1815,6 +1815,7 @@ def client(db_session: AsyncSession) -> TestClient:
 ```
 
 - 통합 테스트는 실제 PostgreSQL에 연결합니다. Mock DB를 사용하지 않습니다.
+- 접속 URL 은 `TEST_DATABASE_URL` 로만 받는다(`test/_testdb.py` 의 `require_test_db_url()`) — 없으면 그 테스트는 건너뛴다. dev DB 로 기본값을 두지 않는다(테스트가 행을 지운다). 버리는 DB 를 띄워 `alembic upgrade head` 한 뒤 지정한다.
 - 각 테스트는 트랜잭션 롤백으로 격리합니다.
 - Anthropic, GitHub 등 외부 API는 테스트용 Provider로 교체합니다.
 
