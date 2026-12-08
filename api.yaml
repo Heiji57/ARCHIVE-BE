@@ -1542,6 +1542,7 @@ paths:
       description: |
         하루·한 달 AI 요청 수(사용자 tz). 상한은 env `AI_DAILY_REQUEST_LIMIT`(50)·`AI_MONTHLY_REQUEST_LIMIT`(1000).
         넘으면 대화 요청이 `429 AI_USAGE_LIMIT_EXCEEDED`. 규칙 기반 추천은 세지 않는다.
+        요청 수는 메시지를 보낼 때(`POST .../messages` 202) 센다 — 그 차례가 실패해도 한 번으로 남는다.
       responses:
         "200":
           description: OK
@@ -1651,7 +1652,8 @@ paths:
       tags: [ai]
       summary: 메시지 보내기 (한 차례 실행, 202)
       description: |
-        사용량을 확인(넘으면 `429 AI_USAGE_LIMIT_EXCEEDED`)하고 사용자 메시지를 저장한 뒤
+        사용량 한 번을 원자적으로 센 뒤(넘으면 `429 AI_USAGE_LIMIT_EXCEEDED` — 동시에 보내도 상한을 넘지 않음)
+        사용자 메시지를 저장하고
         `worker.run_ai_turn`(ai_tasks 큐)에 맡긴다. 진행은 `GET .../stream` SSE 로 받는다.
         모델은 읽기 도구(`list_todos`, `list_events`, `list_commits`, `search_retros`, `get_settings`)를
         바로 쓰고, 바꾸는 일은 제안(`propose_todos`, `propose_moves`, `propose_retro_draft`)으로만 한다 —

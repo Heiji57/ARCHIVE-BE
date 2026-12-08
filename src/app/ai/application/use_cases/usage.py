@@ -49,11 +49,33 @@ class AiUsageService:
                     details=[{"scope": scope, "used": used, "limit": limit}],
                 )
 
+    async def reserve(self, user_id: str, now: datetime | None = None) -> None:
+        """요청 한 번을 원자적으로 센다(넘으면 429 AI_USAGE_LIMIT_EXCEEDED).
+
+        `check` 만으로는 동시 요청이 같은 사용량을 읽고 모두 통과한다 — 여기서는 그날 행을 잠근
+        증가가 판정 기준이다. 넘으면 올린 1 을 되돌리고 거절한다(요청이 롤백되든 커밋되든 정확).
+        """
+        today = await self._today(user_id, now)
+        day_used, month_used = await self._repo.reserve_request(user_id, today)
+        for scope, used, limit in (
+            ("day", day_used, self._day_limit),
+            ("month", month_used, self._month_limit),
+        ):
+            if used > limit:
+                await self._repo.add(user_id, today, -1, 0, 0)
+                raise AiUsageLimitExceededException(
+                    f"AI {scope} quota exceeded.",
+                    details=[{"scope": scope, "used": used - 1, "limit": limit}],
+                )
+
     async def record(
         self, user_id: str, input_tokens: int, output_tokens: int, now: datetime | None = None
     ) -> None:
+        """토큰만 더한다 — 요청 수는 `reserve` 가 이미 셌다."""
+        if not input_tokens and not output_tokens:
+            return
         today = await self._today(user_id, now)
-        await self._repo.add(user_id, today, 1, input_tokens, output_tokens)
+        await self._repo.add(user_id, today, 0, input_tokens, output_tokens)
 
 
 class GetAiUsageUseCase:

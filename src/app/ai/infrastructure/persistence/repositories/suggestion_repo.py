@@ -138,3 +138,18 @@ class AiUsageRepository(IAiUsageRepository):
                 },
             )
         )
+
+    async def reserve_request(self, user_id: str, date_key: str) -> tuple[int, int]:
+        # INSERT … ON CONFLICT DO UPDATE 는 행 잠금을 잡고 커밋된 최신 값에 더한다 — 동시 요청이
+        # 같은 값을 읽고 둘 다 통과하는 일이 없다. 그달 합은 잠금을 잡은 뒤에 읽는다.
+        stmt = insert(AiUsageModel).values(
+            user_id=user_id, date_key=date_key, requests=1, input_tokens=0, output_tokens=0
+        )
+        day = await self._session.scalar(
+            stmt.on_conflict_do_update(
+                index_elements=[AiUsageModel.user_id, AiUsageModel.date_key],
+                set_={"requests": AiUsageModel.requests + 1},
+            ).returning(AiUsageModel.requests)
+        )
+        month = await self.requests_in_month(user_id, date_key[:7])
+        return int(day or 0), month

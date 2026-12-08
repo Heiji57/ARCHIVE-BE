@@ -172,6 +172,14 @@ def _lang(locale: str | None) -> str:
 
 
 @dataclass
+class TokenMeter:
+    """한 차례에서 지금까지 쓴 토큰 — 차례가 중간에 실패해도 쓴 만큼은 기록하려고."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+@dataclass
 class AgentContext:
     user_id: str
     conversation_id: str | None
@@ -186,6 +194,7 @@ class AgentContext:
     enabled_sources: frozenset[str] = frozenset({"calendar", "todo", "retro", "github"})
     memories: list[str] = field(default_factory=list)
     answer_length: str = "normal"
+    meter: TokenMeter = field(default_factory=TokenMeter)
 
     @property
     def today(self) -> date:
@@ -262,6 +271,8 @@ async def run_turn(
         turn = await chat.generate(system, messages, [] if last else specs)
         tokens_in += turn.input_tokens
         tokens_out += turn.output_tokens
+        ctx.meter.input_tokens += turn.input_tokens
+        ctx.meter.output_tokens += turn.output_tokens
         if not turn.calls:
             final = (turn.text or "").strip()
             break
