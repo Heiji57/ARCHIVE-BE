@@ -8,8 +8,12 @@
   지난주 요약 메일
 
 중복 방지: "시각이 지났고 아직 1시간이 안 됨" + "오늘 아직 안 보냄"(user_settings.last_*_date)을
-함께 본다. 작업이 늦게 돌거나 두 번 돌아도 하루 한 번만 보낸다(엄격한 5분 창이면 한 번 늦은
-beat 에 그날 알림이 사라진다). 사용자별 처리는 서로 격리한다(한 사용자 실패가 나머지를 막지 않게).
+함께 본다(엄격한 5분 창이면 한 번 늦은 beat 에 그날 알림이 사라진다). 읽은 값만 믿지 않고 보내기
+전에 발송일을 **조건부 UPDATE 로 선점**한다(`claim_sent` — 이미 오늘이면 0행) — 작업이 겹쳐 돌아도
+하루 한 번만 보낸다. 알림은 선점과 같은 트랜잭션에서 만든다(함께 커밋 → 정확히 한 번). 주간 이메일은
+SMTP 를 되돌릴 수 없어 **선점을 커밋한 뒤** 보낸다(at-most-once — 보내다 죽으면 그 주 메일은 빠진다,
+두 번 가지는 않는다). SMTP 가 실패하면 선점을 풀어 다음 beat 가 다시 시도한다.
+사용자별 처리는 서로 격리한다(한 사용자 실패가 나머지를 막지 않게).
 """
 
 import json
@@ -171,15 +175,36 @@ def _notifier(session) -> Notifier:  # type: ignore[no-untyped-def]
     )
 
 
-_SENT_FIELDS = ("last_due_reminder_date", "last_day_end_reminder_date", "last_weekly_email_date")
+@dataclass(frozen=True)
+class _Email:
+    """선점(claim_sent)을 커밋한 뒤 보낼 메일. 못 보내면 발송일을 `previous` 로 되돌린다."""
+
+    user_id: str
+    to: str
+    subject: str
+    body: str
+    sent_field: str
+    day: date
+    previous: date | None
 
 
-def _sent_marks(s: UserSettings) -> dict[str, date | None]:
-    return {f: getattr(s, f) for f in _SENT_FIELDS}
+async def _send_claimed_email(factory, email: _Email) -> None:  # type: ignore[no-untyped-def]
+    try:
+        await send_email(email.to, email.subject, email.body)
+    except EmailDeliveryFailedException:
+        # 선점을 푼다 — 다음 매시간 beat 가 (재시도 창 안에서) 다시 시도한다.
+        _log.warning("weekly_email.send_failed", user_id=email.user_id, exc_info=True)
+        async with factory.begin() as session:
+            await UserSettingsRepository(session).release_sent(
+                email.user_id, email.sent_field, email.day, email.previous
+            )
 
 
 async def _for_each_user(handler, now: datetime) -> None:  # type: ignore[no-untyped-def]
-    """사용자마다 트랜잭션 하나. 한 사용자의 실패는 로그만 남기고 다음 사용자로 넘어간다."""
+    """사용자마다 트랜잭션 하나. 한 사용자의 실패는 로그만 남기고 다음 사용자로 넘어간다.
+
+    handler 는 그 트랜잭션 안에서 발송일을 선점하고, 커밋 뒤 내보낼 것(SSE 알림·메일)을 돌려준다.
+    """
     factory = get_worker_session_factory()
     async with factory.begin() as session:
         targets = await _targets(session)
@@ -188,7 +213,6 @@ async def _for_each_user(handler, now: datetime) -> None:  # type: ignore[no-unt
         for target in targets:
             structlog.contextvars.bind_contextvars(user_id=target.user_id)
             try:
-                to_push: list[Notification] = []
                 async with factory.begin() as session:
                     settings_repo = UserSettingsRepository(session)
                     settings = await settings_repo.find_by_user_id(target.user_id)
@@ -196,20 +220,11 @@ async def _for_each_user(handler, now: datetime) -> None:  # type: ignore[no-unt
                         # 설정 행이 없으면 기본값(월~금 09시 마감 알림 켜짐)으로 — 행을 만든다.
                         settings = await settings_repo.save(UserSettings.default(target.user_id))
                     local_now = now.astimezone(target.tz)
-                    before = _sent_marks(settings)
-                    pushed = await handler(session, target, settings, local_now)
-                    if pushed is not None:
-                        to_push.append(pushed)
-                    changed = {
-                        k: v
-                        for k, v in _sent_marks(settings).items()
-                        if before[k] != v and v is not None
-                    }
-                    if changed:
-                        # 발송일만 갱신 — 그사이 사용자가 바꾼 다른 설정을 덮지 않는다.
-                        await settings_repo.mark_sent(target.user_id, **changed)
-                for n in to_push:
-                    await _publish(redis, n)
+                    out = await handler(session, target, settings, local_now)
+                if isinstance(out, Notification):
+                    await _publish(redis, out)
+                elif isinstance(out, _Email):
+                    await _send_claimed_email(factory, out)
             except Exception:
                 # 사용자별 격리 경계 — 한 사용자의 실패가 다른 사용자의 알림을 막지 않게 한다.
                 _log.exception("reminders.user_failed", user_id=target.user_id)
@@ -226,7 +241,11 @@ async def _due_reminder(session, target, settings, local_now):  # type: ignore[n
     if not due_reminder_ready(local_now, settings):
         return None
     today = local_now.date()
-    settings.last_due_reminder_date = today
+    # 알림이 꺼진 종류·보낼 게 없는 날도 선점해 둔다(다시 판정하지 않게).
+    if not await UserSettingsRepository(session).claim_sent(
+        target.user_id, "last_due_reminder_date", today
+    ):
+        return None  # 겹쳐 돈 다른 작업이 이미 보냈다
     due_today, overdue = await TodoRepository(session).count_open_due(
         target.user_id, today.isoformat()
     )
@@ -257,7 +276,10 @@ async def _day_end_reminder(session, target, settings, local_now):  # type: igno
     if not day_end_reminder_ready(local_now, settings):
         return None
     today = local_now.date()
-    settings.last_day_end_reminder_date = today
+    if not await UserSettingsRepository(session).claim_sent(
+        target.user_id, "last_day_end_reminder_date", today
+    ):
+        return None  # 겹쳐 돈 다른 작업이 이미 보냈다
     todos = await GetTodosByDateUseCase(TodoRepository(session)).execute(
         GetTodosByDateQuery(user_id=target.user_id, date_key=today.isoformat())
     )
@@ -351,18 +373,20 @@ async def _weekly_email(session, target, settings, local_now):  # type: ignore[n
         "app_url": cfg.frontend_url,
         "unsubscribe_url": unsubscribe_url,
     }
-    try:
-        await send_email(
-            target.email,
-            text["email_subject"].format(**fmt),
-            text["email_body"].format(**fmt),
-        )
-    except EmailDeliveryFailedException:
-        # 날짜를 찍지 않는다 — 다음 매시간 beat 가 (09~12시 안에서) 다시 시도한다.
-        _log.warning("weekly_email.send_failed", user_id=target.user_id, exc_info=True)
-        return None
-    settings.last_weekly_email_date = today
-    return None
+    # 선점은 이 사용자 트랜잭션과 함께 커밋되고, 메일은 그 뒤에 보낸다(_for_each_user).
+    if not await UserSettingsRepository(session).claim_sent(
+        target.user_id, "last_weekly_email_date", today
+    ):
+        return None  # 겹쳐 돈 다른 작업이 이미 보냈다
+    return _Email(
+        user_id=target.user_id,
+        to=target.email,
+        subject=text["email_subject"].format(**fmt),
+        body=text["email_body"].format(**fmt),
+        sent_field="last_weekly_email_date",
+        day=today,
+        previous=settings.last_weekly_email_date,
+    )
 
 
 @celery_app.task(name="worker.send_weekly_email")
