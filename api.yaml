@@ -1422,17 +1422,19 @@ paths:
 
         **행동 학습**(`ai_settings.learningEnabled`, 기본 켬) — 사용자 한 명의 기록만 쓴다. 기록이 없거나
         끄면 위 규칙 그대로.
-        - 빈 칸: 끝낸 시각·직접 정한 시작 시각으로 배운 "평소 하던 시간대"(증거 5건 이상)에 가까운 칸부터,
+        - 빈 칸: 끝낸 시각·직접 정한 시작 시각으로 배운 "평소 하던 시간대"(증거 5건 이상)에 가까운 칸부터
+          (추천·제안 적용으로 정한 시각·길이와 그 시각 그대로 끝낸 것은 증거에서 뺀다 — 앱이 고른 칸이 "평소" 가 되지 않게),
           길이는 태그별 실제 길이(`(n × 중앙값 + 3 × 기본값) / (n + 3)`, 15분 단위) — 전체 기록 3건 미만이거나
           15분 단위로 맞춰 기본값과 같으면 기본값 그대로(긴 기본값은 240분으로 자르지 않는다).
         - 지난 마감: 최근 30일 **직접** 2번 이상 뒤로 미룬 일은 `reasonCode: overdue_deferred` 와 맨 앞 `drop`(내려놓기).
           추천·제안을 적용해 옮긴 것은 미룸으로 세지 않는다.
-        - 순서·노출: 추천 반응(적용·넘김·되돌림) 20건부터 종류·상황(평일/주말 × 오전/오후/저녁)별 받아들일
+        - 순서·노출: 추천 반응(추천마다 마지막 적용·넘김·되돌림 하나) 20건부터 종류·상황(평일/주말 × 오전/오후/저녁)별 받아들일
           확률을 톰슨 샘플링으로 뽑아 `확률 × 급함` 순. 낮게 뽑히면 이번엔 빼지만 가끔 다시 보인다(탐색).
-          같은 날·같은 시간대 안에서는 추천마다 뽑힌 값이 같다(다른 추천을 눌러도 남은 것은 그대로). 버튼은 자주 누른 순
+          같은 날·같은 시간대(사용자 tz 0~12시·12~18시·18~24시) 안에서는 추천마다 뽑힌 값이 같다 — 반응은 다음 시간대부터
+          순위에 쓰므로 하나를 적용·넘겨도 남은 추천의 노출·순서는 그대로다. 버튼은 자주 누른 순
           (`drop` 은 맨 앞 고정) — 적용은 `actionCode` 로. 보였다가 순위에서 숨긴 추천은 다시 보이기 전까지
           '무시'(그날 반응 없음)로 세지 않는다.
-        - `learned: true` = 학습한 값이 순서·시각·길이·문구에 쓰였다.
+        - `learned: true` = 학습한 값이 순서·시각·길이·문구에 쓰였다(학습한 시간대로 칸을 고르면 `reasonCode` 가 `free_slot` 이어도 true).
       parameters:
         - in: query
           name: date
@@ -1516,7 +1518,8 @@ paths:
       summary: 추천 적용 되돌리기
       description: |
         바뀐 필드를 이전 값으로 되돌리고 추천을 다시 보이게(`shown`) 한다. 적용이 남긴 학습 기록(옮김·시간 정함·끝냄)도
-        지운다 — 되돌린 변경은 학습에 세지 않는다.
+        지운다 — 되돌린 변경은 학습에 세지 않는다. 학습에서 적용은 없던 일이 되고(적용한 상황·버튼·끝냄 보너스 모두),
+        되돌림은 이유 없는 넘김만큼 가벼운 '안 받아들임' 으로 센다.
       parameters:
         - { name: suggestion_id, in: path, required: true, schema: { type: string } }
       x-error-codes: [AI_SUGGESTION_NOT_FOUND, AI_SUGGESTION_ACTION_INVALID]
@@ -1598,6 +1601,7 @@ paths:
         하루·한 달 AI 요청 수(사용자 tz). 상한은 env `AI_DAILY_REQUEST_LIMIT`(50)·`AI_MONTHLY_REQUEST_LIMIT`(1000).
         넘으면 대화 요청이 `429 AI_USAGE_LIMIT_EXCEEDED`. 규칙 기반 추천은 세지 않는다.
         `learning` 은 최근 30일 추천 반응 수와 비율(분모 0 이면 null). 학습을 끄면 새 기록이 없어 0 으로 줄어든다.
+        반응은 추천마다 마지막 반응 하나로 센다 — 적용 → 되돌림이면 `undone` 만, 다시 적용하면 `applied` 만.
       responses:
         "200":
           description: OK
@@ -1620,13 +1624,13 @@ paths:
                             properties:
                               enabled: { type: boolean }
                               ready: { type: boolean, description: 순서·노출에 학습을 쓰기 시작했는지(추천 반응 20건 이상) }
-                              shown: { type: integer }
-                              applied: { type: integer }
+                              shown: { type: integer, description: 보이거나 반응한 추천 수 }
+                              applied: { type: integer, description: 적용하고 되돌리지 않은 추천 수 }
                               dismissed: { type: integer }
-                              undone: { type: integer }
+                              undone: { type: integer, description: 마지막 반응이 되돌림인 추천 수 }
                               doneAfterApply: { type: integer, description: 적용한 그날 끝낸 수 }
                               acceptRate: { type: number, nullable: true, description: applied / shown }
-                              undoRate: { type: number, nullable: true, description: undone / applied }
+                              undoRate: { type: number, nullable: true, description: undone / (applied + undone) }
                               doneAfterApplyRate: { type: number, nullable: true, description: doneAfterApply / applied }
         "401":
           $ref: "#/components/responses/Unauthorized_401"
