@@ -13,6 +13,8 @@ from redis.exceptions import RedisError
 
 from app.ai.infrastructure.container.providers import AiProvider
 from app.ai.presentation.router import router as ai_router
+from app.auth.domain.exceptions.exceptions import AvatarTooLargeException
+from app.auth.presentation.router import AVATAR_REQUEST_MAX_BYTES
 from app.auth.presentation.router import router as auth_router
 from app.auth.presentation.router_v2 import router as auth_router_v2
 from app.calendars.infrastructure.container.providers import CalendarsProvider
@@ -50,6 +52,7 @@ from app.shared.infrastructure.container.providers import (
     RequestProvider,
 )
 from app.shared.infrastructure.database import models as _orm_models  # noqa: F401  (FK 대상 등록)
+from app.shared.infrastructure.http.body_limit import BodySizeLimitMiddleware
 from app.shared.infrastructure.logger.request_context import (
     REQUEST_ID_HEADER,
     RequestContextMiddleware,
@@ -112,6 +115,11 @@ def create_app() -> FastAPI:
 
     # 순서 주의 — add_middleware 는 바깥쪽에 쌓는다. RequestContext 를 먼저 추가해 CORS 보다
     # 안쪽에 둬야, 처리되지 않은 예외로 여기서 만든 500 응답에도 CORS 헤더가 붙는다.
+    # 본문 상한은 그보다 더 안쪽 — 파싱 전에 자르고, 그 413 에도 request id·CORS 헤더가 붙게.
+    app.add_middleware(
+        BodySizeLimitMiddleware,
+        limits={"/api/v1/auth/me/avatar": (AVATAR_REQUEST_MAX_BYTES, AvatarTooLargeException)},
+    )
     app.add_middleware(RequestContextMiddleware)
     app.add_middleware(
         CORSMiddleware,

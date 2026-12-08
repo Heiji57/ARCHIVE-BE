@@ -54,7 +54,6 @@ from app.auth.application.use_cases.revoke_session import (
 from app.auth.application.use_cases.send_email_verification import SendEmailVerificationUseCase
 from app.auth.application.use_cases.verify_email_code import VerifyEmailCodeUseCase
 from app.auth.domain.exceptions.exceptions import (
-    AvatarTooLargeException,
     OAuthProviderResponseInvalidException,
     OAuthProviderUnavailableException,
     OnboardingTokenInvalidException,
@@ -369,18 +368,19 @@ async def delete_account(
     return out
 
 
+# 요청 본문 전체 상한(멀티파트 여유분 64KB) — 본문을 파싱하기 전에 `BodySizeLimitMiddleware`
+# (main.py 에 등록)가 Content-Length·실제 받은 바이트(chunked 포함)로 자른다. 파일 크기 최종 판정은
+# 아래 읽기와 유스케이스.
+AVATAR_REQUEST_MAX_BYTES = AVATAR_MAX_BYTES + 65536
+
+
 @router.post("/me/avatar", response_model=ApiResponse[UserResponse])
 async def upload_avatar(
-    request: Request,
     use_case: FromDishka[UploadAvatarUseCase],
     file: UploadFile = File(...),
     current_user: UserContext = Depends(get_current_user),
 ) -> ApiResponse[UserResponse]:
     """png/jpeg/webp, 2MB 이하. 256px 정사각형 webp 로 줄여 저장한다."""
-    # 본문을 다 받기 전 Content-Length 로 먼저 거른다(멀티파트 여유분 64KB). 최종 판정은 아래 읽기.
-    declared = request.headers.get("content-length")
-    if declared and declared.isdigit() and int(declared) > AVATAR_MAX_BYTES + 65536:
-        raise AvatarTooLargeException()
     raw = await file.read(AVATAR_MAX_BYTES + 1)  # 상한보다 1바이트만 더 읽어 크기 초과를 판별
     user = await use_case.execute(current_user.id, file.content_type, raw)
     return ApiResponse.ok(UserResponse.from_entity(user))
