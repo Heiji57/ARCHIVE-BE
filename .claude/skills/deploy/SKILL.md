@@ -37,4 +37,6 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
    STORAGE_EXPORT_BUCKET=archive-exports
    ```
 
+   `STORAGE_ENDPOINT_URL`·`STORAGE_AVATAR_PUBLIC_URL` 은 `https://` 까지 쓴다(스킴·호스트가 없으면 시작하지 않는다). 사진·내보내기 버킷이 같아도 시작하지 않는다.
+
 4. 내보내기 내려받기는 API 가 R2 서명 URL(5분)로 307 을 보낸다. FE 가 브라우저 이동(`<a href>`)으로 열면 설정할 것이 없고, `fetch` 로 받는다면 내보내기 버킷 CORS 에 FE origin 의 `GET` 을 허용한다.

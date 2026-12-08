@@ -60,6 +60,26 @@ def test_s3_backend_requires_all_fields() -> None:
     assert StorageConfig(backend="local").backend == "local"  # 로컬은 아무것도 필요 없다
 
 
+@pytest.mark.parametrize("field", ["endpoint_url", "avatar_public_url"])
+@pytest.mark.parametrize(
+    "value",
+    ["acct.r2.cloudflarestorage.com", "ftp://acct.example.com", "https:///no-host", "https://[bad"],
+)
+def test_s3_urls_need_http_scheme_and_host(field: str, value: str) -> None:
+    # 스킴이 없으면 boto3 가 첫 사용 때 ValueError, avatarUrl 은 상대 경로 — 시작할 때 막는다.
+    with pytest.raises(ValidationError, match=f"STORAGE_{field.upper()}") as exc:
+        StorageConfig(**{**_S3, field: value})  # type: ignore[arg-type]
+    assert value not in str(exc.value)  # 값은 오류에 싣지 않는다
+    ok = StorageConfig(**{**_S3, field: "http://localhost:9000"})  # type: ignore[arg-type]
+    assert getattr(ok, field) == "http://localhost:9000"
+
+
+def test_s3_avatar_and_export_buckets_must_differ() -> None:
+    # 고아 사진 정리는 사진 버킷 전체를 지우고 사진 버킷은 공개 — 같으면 zip 이 공개·삭제된다.
+    with pytest.raises(ValidationError, match="must differ"):
+        StorageConfig(**{**_S3, "export_bucket": _S3["avatar_bucket"]})  # type: ignore[arg-type]
+
+
 def test_production_refuses_local_files() -> None:
     # 운영 compose 는 볼륨이 없다 — 로컬 파일이면 조용히 깨지므로 시작할 때 막는다.
     with pytest.raises(ValidationError, match="STORAGE_BACKEND=s3"):
