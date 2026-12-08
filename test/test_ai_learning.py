@@ -166,6 +166,36 @@ def test_hours_minutes_and_deferrals():
     assert m.deferrals == {"c": 2}
 
 
+def test_app_chosen_times_are_not_time_or_length_evidence():
+    """앱이 고른 칸(추천·제안 적용)을 받아들인 것은 '평소 하던 시간'·'보통 길이' 증거가 아니다.
+
+    그 할 일을 사용자가 나중에 직접 옮기면 그것은 센다."""
+    events = []
+    for i in range(3):
+        events.append(_ev("todo_retimed", i + 1, tid=f"t{i}", hour=10, minutes=30,
+                          source=f"suggestion:s{i}"))
+        # 앱이 정한 시각 그대로 끝냄 — 시작 시각·길이가 앱이 고른 값이다
+        events.append(_ev("todo_done", i + 0.5, tid=f"t{i}", hour=10, minutes=30,
+                          day="2026-11-15"))
+    events.append(_ev("todo_done", 1, tid="m1", hour=11, minutes=30, source="suggestion:s9"))
+    events.append(_ev("todo_retimed", 1, tid="p1", hour=10, minutes=30, source="proposal:p1"))
+    m = build_model(events, _NOW, _TODAY)
+    assert sum(m.hours.get("*", [0.0])) == 0.0 and m.minutes == {}
+
+    todos = [TodoSnapshot(id="x", title="x", status="not-start", date_key="2026-11-16")]
+    [got] = free_slot_suggestions(todos, _at(9), _at(18), 30, "Asia/Seoul", _T,
+                                  now=_at(6), model=m)
+    assert got.reason_code == "free_slot" and not got.learned
+
+    # 사용자가 그 할 일 시간을 직접 바꾸면(출처 없음) 그 뒤 기록은 센다
+    later = [
+        _ev("todo_retimed", 0.4, tid="t0", hour=15, minutes=60),
+        _ev("todo_done", 0.3, tid="t0", hour=15, minutes=60, day="2026-11-16"),
+    ]
+    m = build_model(events + later, _NOW, _TODAY)
+    assert m.hours["*"][15] == pytest.approx(3.0, rel=1e-2) and m.minutes["*"] == [60, 60]
+
+
 def test_model_json_round_trip():
     m = build_model(
         [_ev("todo_done", tid="a", hour=9, minutes=30, tag="x")], _NOW, _TODAY

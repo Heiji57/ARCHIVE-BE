@@ -14,11 +14,11 @@
 
 되돌림을 이유 없는 넘김만큼만 세는 것은 잘못 누르고 바로 되돌린 것일 수도 있어서다.
 
-시간대(B)는 끝낸 시각(무게 1)과 시작 시각을 정하거나 옮긴 것(무게 2 — 빈 칸 추천을 적용한
-것도 할 일 수정이라 여기로 들어온다).
-길이(C)는 시간 있는 할 일을 끝냈거나 시간을 정했을 때의 길이(분). 미룸(D)은 최근 30일 사용자가
-직접 날짜를 뒤로 옮긴 횟수 — 추천·제안 적용으로 옮긴 것(`source`)은 앱이 권한 대로 한 것이라 빼고,
-되돌린 적용의 기록은 되돌릴 때 지워진다.
+시간대(B)는 끝낸 시각(무게 1)과 시작 시각을 직접 정하거나 옮긴 것(무게 2), 길이(C)는 시간 있는
+할 일을 끝냈거나 시간을 정했을 때의 길이(분). 둘 다 **사용자가 정한 값만** — 추천·제안 적용
+(`source`)이 정한 시각·길이와, 앱이 정한 시각을 사용자가 안 바꾼 채 끝낸 것은 앱이 고른 값이라
+빼고(스스로 강화하지 않게), 사용자가 그 뒤 직접 옮기면 다시 센다. 미룸(D)은 최근 30일 사용자가
+직접 날짜를 뒤로 옮긴 횟수 — 적용으로 옮긴 것은 빼고, 되돌린 적용의 기록은 되돌릴 때 지워진다.
 """
 
 from dataclasses import dataclass
@@ -133,14 +133,22 @@ def build_model(events: list[BehaviorEvent], now: datetime, today: date) -> Beha
             for arm in arms(r.undid or e):
                 arm.neg += _UNDO_WEIGHT * w
 
+    app_timed: set[str] = set()  # 앱이 정한 시각을 사용자가 아직 안 바꾼 할 일
     for e in ordered:
         w = weight(e.created_at, now)
         d = e.data
-        if e.type == "todo_done":
-            add_hour(d.get("tag"), d.get("hour"), w)
-            add_minutes(d.get("tag"), d.get("minutes"))
-        elif e.type == "todo_retimed":
+        if e.type == "todo_retimed":
+            if d.get("source"):
+                if e.todo_id:
+                    app_timed.add(e.todo_id)
+                continue
+            app_timed.discard(e.todo_id or "")
             add_hour(d.get("tag"), d.get("hour"), _RETIMED_HOUR_WEIGHT * w)
+            add_minutes(d.get("tag"), d.get("minutes"))
+        elif e.type == "todo_done":
+            if d.get("source") or (e.todo_id or "") in app_timed:
+                continue
+            add_hour(d.get("tag"), d.get("hour"), w)
             add_minutes(d.get("tag"), d.get("minutes"))
         elif e.type == "todo_moved" and e.todo_id and not d.get("source"):
             recent = (now - e.created_at).days < _DEFER_WINDOW_DAYS
