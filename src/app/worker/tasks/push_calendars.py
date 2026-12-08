@@ -44,6 +44,8 @@ from app.shared.domain.utils.id import generate_id
 from app.shared.infrastructure.config.oauth import GoogleCalendarConfig
 from app.shared.infrastructure.config.settings import get_settings
 from app.todo.domain.models.todo import Todo
+from app.todo.domain.models.value_objects import TaskStatus
+from app.todo.domain.utils.recurrence import build_gcal_instance_id
 from app.todo.infrastructure.persistence.repositories.todo_repo import TodoRepository
 from app.worker.celery_app import celery_app
 from app.worker.db import get_worker_session_factory
@@ -132,6 +134,7 @@ async def _finalize(
     attempt_id: str,
     outcome: PushOutcome,
 ) -> None:
+    relinked: list[Todo] = []
     async with factory.begin() as session:
         repo = TodoRepository(session)
         if outcome.kind == "delete_success":
@@ -141,6 +144,14 @@ async def _finalize(
             affected = await repo.finalize_push_success(
                 todo.id, user_id, attempt_id, outcome.result_gid
             )
+            # 시리즈 base 가 새 Google 일정이 됐다(되살린 뒤 첫 push, Google 에서 지워져 다시
+            # 만듦 등) — 새 일정의 RRULE 은 모든 회차를 다시 보여 주므로 예외 row 를 새 gid 에
+            # 다시 잇는다(취소 회차는 지우고, 옮긴 회차는 instance PATCH).
+            if affected and todo.is_series_base and outcome.result_gid != todo.google_event_id:
+                relinked = await repo.relink_series_exceptions(
+                    todo.id, user_id, outcome.result_gid
+                )
+    _reapply_series_exceptions(user_id, outcome.result_gid, relinked)
     # finalize race(상태 변경됨) + 이번에 새로 만든 이벤트 → orphan(중복) 정리.
     if (
         not affected
@@ -169,6 +180,26 @@ async def _finalize(
                 redis, user_id, todo.id, calendar_linked=True,
                 calendar_push_status="synced", type_="success",
             )
+
+
+def _reapply_series_exceptions(
+    user_id: str, master_gid: str | None, relinked: list[Todo]
+) -> None:
+    """다시 이은 예외 row 를 새 시리즈 일정에 반영한다 — 커밋 뒤에 enqueue.
+
+    취소한 회차는 그 instance 를 지우고(`DELETE /todos/{id}?scope=this` 와 같은 삭제 task),
+    옮기거나 고친 회차는 instance PATCH push 로 보낸다.
+    """
+    for exc in relinked:
+        if exc.status == TaskStatus.CANCELLED:
+            if master_gid is None:
+                continue
+            instance_id = build_gcal_instance_id(
+                master_gid, exc.original_start_time, exc.original_date_key
+            )
+            delete_calendar_event_task.delay(user_id, instance_id)
+        else:
+            push_calendar_event_task.delay(user_id, exc.id)
 
 
 async def _finalize_failure(

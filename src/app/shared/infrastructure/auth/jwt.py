@@ -1,4 +1,6 @@
+import asyncio
 import time
+import weakref
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -92,14 +94,20 @@ async def get_current_user(
 # ── 지운 계정의 남은 access token 막기 ───────────────────────────────────────
 # get_current_user 는 DB 를 읽지 않으므로, 계정 삭제 때 Redis 에 표식을 access token 수명만큼 둔다.
 DELETED_USER_KEY = "deleted_user:{user_id}"
-_redis: Redis | None = None
+# redis.asyncio 커넥션은 만든 이벤트 루프에 묶인다 — 모듈 전역 하나를 두면 루프가 바뀐 뒤(테스트의
+# TestClient 마다 새 루프 등) 'Event loop is closed'(RedisError 아님)로 500 이 난다. 루프마다 하나.
+_redis_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Redis]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _deleted_marker_redis() -> Redis:
-    global _redis
-    if _redis is None:
-        _redis = Redis.from_url(get_settings().redis.auth_url, decode_responses=True)
-    return _redis
+    loop = asyncio.get_running_loop()
+    redis = _redis_by_loop.get(loop)
+    if redis is None:
+        redis = Redis.from_url(get_settings().redis.auth_url, decode_responses=True)
+        _redis_by_loop[loop] = redis
+    return redis
 
 
 async def is_account_deleted(user_id: str) -> bool:

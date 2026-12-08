@@ -131,4 +131,5 @@ async def test_cancelled_events_trash_todos_with_one_notification():
     assert notice.calls == [2]
     # 반복의 한 회차는 휴지통이 아니라 취소(회차 유일 인덱스를 휴지통 행이 차지하지 않게)
     assert [(t.id, t.status) for t in todos.saved] == [("todo_g3", TaskStatus.CANCELLED)]
-    assert todos.unlinked == ["todo_g3"]
+    # 휴지통 행도 gid 를 비운다 — Google 에서 되살린 일정을 다시 가져올 수 있게
+    assert todos.unlinked == ["todo_g1", "todo_g2", "todo_g3"]

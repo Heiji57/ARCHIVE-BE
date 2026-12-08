@@ -11,7 +11,7 @@ exception row 로 실체화한다(delete_todo.py::_cancel_slot). 이 row 는 DB 
 는 걸러내면서 CANCELLED row 는 걸러내지 않았다. find_by_full_text 와 get_todo_stats 는
 이미 `status != 'cancelled'` 필터를 갖고 있었음 — 동일 정책을 두 메서드에도 적용했다.
 
-이 테스트는 실제 Postgres(dev docker-compose 스택, localhost:5437)에 대해 실행되는
+이 테스트는 실제 Postgres(`TEST_DATABASE_URL` — 없으면 건너뛴다, test/_testdb.py)에 대해 실행되는
 통합 테스트다 — fake repo 로는 SQL 필터 누락을 재현할 수 없기 때문이다. 전용 테스트
 유저를 만들고 끝나면 cascade delete 로 정리한다.
 
@@ -20,19 +20,12 @@ exception row 로 실체화한다(delete_todo.py::_cancel_slot). 이 row 는 DB 
     .venv/bin/python test/test_cancelled_exception_list_exclusion.py
 """
 import asyncio
-import os
 import sys
 from datetime import datetime, timezone
 
+from _testdb import require_test_db_url
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-
-# 컨테이너 내부 DATABASE_URL(host=postgres)은 호스트에서 직접 실행할 때는 resolve 되지
-# 않는다 — docker-compose 가 5437 로 포워딩하는 로컬 접속 DSN을 직접 구성한다.
-_TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://ADMIN:heijiADMIN20090220!@localhost:5437/archive",
-)
 
 from app.shared.domain.utils.id import generate_id
 from app.todo.application.dtos.queries import GetTodosByDateQuery, GetTodosByRangeQuery
@@ -63,7 +56,7 @@ class _Db:
     끝나면 dispose 한다."""
 
     def __init__(self) -> None:
-        self.engine = create_async_engine(_TEST_DB_URL)
+        self.engine = create_async_engine(require_test_db_url())
         self.session: AsyncSession = async_sessionmaker(self.engine, expire_on_commit=False)()
 
     async def setup_user(self) -> None:

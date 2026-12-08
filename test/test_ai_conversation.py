@@ -6,10 +6,10 @@
 - 설정에서 끈 출처의 도구는 모델에게 넘기지 않고, 불러도 오류 결과만 돌려준다.
 """
 
-import os
 from datetime import UTC, datetime
 
 import pytest
+from _testdb import require_test_db_url
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -53,10 +53,6 @@ from app.todo.infrastructure.persistence.repositories.todo_repo import TodoRepos
 from app.topic.infrastructure.persistence.repositories.chunk_repo import TodoEmbeddingRepository
 from app.user.infrastructure.persistence.repositories.user_repo import UserRepository
 
-_TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://ADMIN:heijiADMIN20090220!@localhost:5437/archive",
-)
 _USER = "usr_redesign_chat"
 
 
@@ -97,7 +93,7 @@ class _ScriptedModel:
 
 @pytest.fixture
 async def factory():
-    engine = create_async_engine(_TEST_DB_URL)
+    engine = create_async_engine(require_test_db_url())
     f = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with f.begin() as s:

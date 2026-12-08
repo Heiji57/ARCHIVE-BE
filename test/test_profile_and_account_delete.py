@@ -1,12 +1,12 @@
 """01 §2 프로필 이름·사진, 01 §3 계정 soft delete."""
 
 import io
-import os
 import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from _testdb import require_test_db_url
 from PIL import Image
 from pydantic import SecretStr, ValidationError
 from sqlalchemy import text
@@ -351,16 +351,12 @@ async def test_get_current_user_rejects_deleted_marker(monkeypatch):
 
 # ── DB: 지운 계정은 없는 계정, 같은 이메일로 다시 가입, 30일 뒤 완전 삭제 ─────
 
-_TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://ADMIN:heijiADMIN20090220!@localhost:5437/archive",
-)
 _IDS = ("usr_redesign_del_old", "usr_redesign_del_new", "usr_redesign_del_recent")
 
 
 @pytest.fixture
 async def factory():
-    engine = create_async_engine(_TEST_DB_URL)
+    engine = create_async_engine(require_test_db_url())
     f = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with f.begin() as s:

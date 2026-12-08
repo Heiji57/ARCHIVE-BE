@@ -7,9 +7,9 @@
 
 TEST_DATABASE_URL 의 DB 는 head 까지 마이그레이션돼 있어야 한다.
 """
-import os
 
 import pytest
+from _testdb import require_test_db_url
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -37,10 +37,6 @@ from app.todo.domain.exceptions.exceptions import TagNotFoundException
 from app.todo.infrastructure.persistence.repositories.todo_repo import TodoRepository
 from app.todo.infrastructure.persistence.repositories.user_tag_repo import UserTagRepository
 
-_TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://ADMIN:heijiADMIN20090220!@localhost:5437/archive",
-)
 _USERS = ("usr_redesign_cal_a", "usr_redesign_cal_b")
 
 
@@ -59,7 +55,7 @@ class _Queue:
 
 @pytest.fixture
 async def factory():
-    engine = create_async_engine(_TEST_DB_URL)
+    engine = create_async_engine(require_test_db_url())
     f = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with f.begin() as s:

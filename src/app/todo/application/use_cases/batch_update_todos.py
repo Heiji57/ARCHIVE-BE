@@ -25,8 +25,9 @@ class BatchUpdateResult:
 class BatchUpdateTodosUseCase:
     """여러 todo 를 한 트랜잭션에서 수정한다 (전부 아니면 전무).
 
-    건별 규칙은 단건 수정(`UpdateTodoUseCase`)을 그대로 쓴다. 요청 스코프 세션이
-    `factory.begin()` 트랜잭션이라, 예외를 던지면 앞선 변경까지 함께 롤백된다.
+    건별 규칙은 단건 수정(`UpdateTodoUseCase`)을 그대로 쓴다. 요청 스코프 세션은 에러 응답이면
+    롤백하므로(shared/infrastructure/database/transaction.py), 예외를 던지면 앞선 변경까지
+    함께 롤백된다.
     하나라도 실패하면 나머지도 끝까지 검사해 건별 실패 이유를 모아 던진다.
 
     `previous` 는 **묶음 전** 상태다 — 모든 대상을 먼저 읽어 둔 뒤 적용한다. 건마다

@@ -1,7 +1,6 @@
 """12 §2 내보내기 — 동시 하나·24시간 3번, zip 내용(휴지통 제외·폴더 구조·월별), 7일 뒤 410."""
 
 import json
-import os
 import zipfile
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -9,6 +8,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
+from _testdb import require_test_db_url
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -30,16 +30,12 @@ from app.shared.infrastructure.auth.jwt import (
 )
 from app.user.infrastructure.persistence.repositories.user_repo import UserRepository
 
-_TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://ADMIN:heijiADMIN20090220!@localhost:5437/archive",
-)
 _U, _OTHER = "usr_redesign_export", "usr_redesign_export_b"
 
 
 @pytest.fixture
 async def factory():
-    engine = create_async_engine(_TEST_DB_URL)
+    engine = create_async_engine(require_test_db_url())
     f = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with f.begin() as s:

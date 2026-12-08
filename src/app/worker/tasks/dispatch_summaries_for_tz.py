@@ -8,7 +8,8 @@
 - 1월 1일(현지): annual 트리거 → monthly/weekly skip
 - 매월 1일(현지): monthly 트리거 → weekly skip
 - 매주 주 시작 요일(현지, `user_settings.week_start` — 월 또는 일): weekly 트리거
-  주 시작 요일을 바꾼 직후 주는 `adjust_week_after_start_change` 로 6일/8일 보정한다.
+  주 시작 요일을 바꾼 직후 주는 `adjust_week_after_start_change` 로 6일/8일(빈 날이 있으면
+  최대 13일) 보정한다.
 """
 import hashlib
 import os

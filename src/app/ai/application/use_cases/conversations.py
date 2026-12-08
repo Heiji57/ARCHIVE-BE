@@ -10,7 +10,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.ai.application.ports import ChatModelPort, CommitPort, EventSink, RetroPort, TodoPort
-from app.ai.application.services.agent import AgentContext, AgentOutcome, run_turn
+from app.ai.application.services.agent import AgentContext, AgentOutcome, TokenMeter, run_turn
 from app.ai.application.use_cases.usage import AiUsageService
 from app.ai.domain.exceptions.exceptions import AiConversationNotFoundException
 from app.ai.domain.models.conversation import ChatMessage, Conversation
@@ -86,9 +86,10 @@ class PostMessageUseCase:
     async def execute(
         self, user_id: str, conversation_id: str, text: str, context: dict[str, Any] | None
     ) -> ChatMessage:
-        """사용량을 먼저 확인(넘으면 429)하고 사용자 메시지를 저장한다. 첫 메시지가 제목이 된다."""
+        """사용량 한 번을 원자적으로 잡고(넘으면 429) 사용자 메시지를 저장한다. 첫 메시지가 제목이
+        된다. 요청 수는 여기서 세므로 차례가 실패해도 남는다 — 워커는 토큰만 더한다."""
         conversation = await _owned(self._repo, user_id, conversation_id)
-        await self._usage.check(user_id)
+        await self._usage.reserve(user_id)
         now = datetime.now(UTC)
         message = await self._repo.add_message(
             ChatMessage(
@@ -144,9 +145,11 @@ class RunAiTurnUseCase:
         enabled_sources: frozenset[str] | None = None,
         memories: list[str] | None = None,
         answer_length: str = "normal",
+        meter: TokenMeter | None = None,
     ) -> tuple[AgentOutcome, str]:
         """(결과, 저장한 답 메시지 id). `done` 이벤트는 호출자가 **커밋 뒤** 보낸다 — 그래야 FE 가
-        done 을 받고 메시지를 다시 읽을 때 답이 보인다."""
+        done 을 받고 메시지를 다시 읽을 때 답이 보인다. `meter` 에는 모델 호출마다 토큰이 쌓인다 —
+        차례가 실패해 이 트랜잭션이 롤백돼도 호출자가 쓴 토큰을 따로 기록할 수 있게."""
         conversation = await _owned(self._repo, user_id, conversation_id)
         settings = await self._settings_repo.find_by_user_id(user_id) or UserSettings.default(
             user_id
@@ -168,6 +171,8 @@ class RunAiTurnUseCase:
         )
         if enabled_sources is not None:
             ctx.enabled_sources = enabled_sources
+        if meter is not None:
+            ctx.meter = meter
         history = await self._repo.list_messages(conversation.id, limit=40)
         if expect_message_id and all(m.id != expect_message_id for m in history):
             raise MessageNotYetVisibleError(expect_message_id)

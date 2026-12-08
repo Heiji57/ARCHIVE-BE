@@ -124,7 +124,7 @@ class ITodoRepository(ABC):
 
     @abstractmethod
     async def purge(self, id: str, user_id: str) -> list[str]:
-        """영구 삭제 — 지운 row id(시리즈면 예외 row 까지)."""
+        """영구 삭제 — 지운 row id(시리즈면 예외 row 까지). 일반 할 일·시리즈 base id 만 받는다."""
         ...
 
     @abstractmethod
@@ -175,6 +175,17 @@ class ITodoRepository(ABC):
         """사용자 행동으로 콘텐츠 push 예약 — status='pending', intent='push',
         retry_count=0, sync_attempt_id/push_started_at=NULL. google_event_id 는 보존
         (기존 이벤트가 있으면 update, 없으면 create)."""
+        ...
+
+    @abstractmethod
+    async def relink_series_exceptions(
+        self, series_id: str, user_id: str, master_google_event_id: str
+    ) -> list[Todo]:
+        """시리즈 base 가 새 Google 일정으로 연동됐을 때(되살린 뒤 첫 push 등) 예외 row 를 잇는다.
+
+        모든 예외 row 의 `master_google_event_id` 스냅샷을 새 gid 로 맞추고, 취소 아닌 row 는
+        push 대기(instance PATCH)로 둔다. 취소 row 는 push 상태를 건드리지 않는다 — 호출자가
+        그 회차 instance 를 지운다. 갱신된 예외 row 전부를 돌려준다(지운 row 제외)."""
         ...
 
     @abstractmethod

@@ -154,6 +154,10 @@ class SyncCalendarEventsUseCase:
                         await self._todo_repo.clear_calendar_link(linked.id, user_id)
                     elif auto_delete:
                         # 휴지통으로(30일 안에 되살릴 수 있다). 시리즈 base 면 예외 row 까지.
+                        # Google 쪽 일정은 이미 없으니 gid 를 먼저 비운다 — 휴지통 행이 gid 유일
+                        # 인덱스를 차지하면 Google 에서 일정을 되살렸을 때 다시 가져오기가
+                        # ON CONFLICT DO NOTHING 으로 조용히 건너뛰어진다.
+                        await self._todo_repo.clear_calendar_link(linked.id, user_id)
                         await self._todo_repo.soft_delete(
                             linked.id, user_id, with_series=linked.is_series_base
                         )
