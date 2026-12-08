@@ -484,7 +484,7 @@ class CreateTodoUseCase:
 
 - Use Case는 도메인 객체를 조합하고 repository를 호출합니다.
 - infrastructure 구현체를 직접 import하지 않습니다. 인터페이스만 타입 힌트로 사용합니다.
-- 트랜잭션은 dishka provider가 `factory.begin()`으로 관리합니다. Use Case는 명시적 commit/rollback을 호출하지 않습니다.
+- 트랜잭션은 dishka 요청 스코프 세션 provider가 관리합니다(§16 "요청 트랜잭션 — 응답 상태로 커밋/롤백"). Use Case는 명시적 commit/rollback을 호출하지 않습니다 — 예외를 던지면(에러 응답이 나가면) 그 요청의 쓰기는 전부 롤백됩니다.
 
 ---
 
@@ -706,10 +706,13 @@ class SharedProvider(Provider):
     @provide(scope=Scope.REQUEST)   # 세션 자체는 요청마다 생성/소멸
     async def db_session(
         self, factory: async_sessionmaker[AsyncSession]
-    ) -> AsyncGenerator[AsyncSession, None]:
-        async with factory.begin() as session:   # begin() = 성공 시 자동 커밋, 예외 시 자동 롤백
-            yield session
+    ) -> AsyncGenerator[AsyncSession, BaseException | None]:
+        async with factory() as session:
+            exc = yield session          # dishka 는 예외를 throw 가 아니라 yield 의 값으로 넘긴다
+            await end_transaction(session, commit=exc is None)
 ```
+
+> `factory.begin()` 을 provider 에 쓰지 않는다 — dishka 가 예외를 값으로 넘겨 `begin()` 블록이 정상 종료(커밋)된다. HTTP 요청은 `HttpSessionProvider` 가 이 provider 를 덮어써 **응답 상태 코드**로 커밋/롤백을 정한다(§16 "요청 트랜잭션").
 
 ### 앱 초기화
 
@@ -812,6 +815,8 @@ Use Case에서 전파 (별도 변환 없이 그대로 올림)
 GlobalExceptionHandler (shared/infrastructure/errors/handler.py)
     ↓ HTTP 상태 코드는 handler의 STATUS_MAP에서 결정
 HTTP Response { status, code, data, details }
+    ↓ 4xx/5xx 응답이면
+요청 DB 트랜잭션 롤백 (§16 "요청 트랜잭션 — 응답 상태로 커밋/롤백")
 ```
 
 ### 에러 응답 형식
@@ -1077,6 +1082,17 @@ result = await loop.run_in_executor(None, sync_blocking_function, arg1, arg2)
 ---
 
 ## 16. 데이터베이스
+
+### 요청 트랜잭션 — 응답 상태로 커밋/롤백
+
+HTTP 요청 하나 = DB 트랜잭션 하나(`HttpSessionProvider.db_session`, `shared/infrastructure/database/transaction.py`). **클라이언트가 받은 상태 코드가 2xx/3xx 일 때만 커밋**하고, 4xx/5xx 면 롤백한다.
+
+- 왜 상태 코드인가: 예외 핸들러(`BaseAppException`·`RequestValidationError`·`HTTPException`·`RedisError`)는 dishka `ContainerMiddleware` **안쪽**(Starlette `ExceptionMiddleware`)에서 예외를 응답으로 바꾼다 — 컨테이너는 예외 없이 닫혀 `factory.begin()` 이면 커밋된다(예: `POST /todos/batch` 가 400 `TODO_BATCH_FAILED` 인데 앞 건이 커밋). 처리 안 된 예외도 dishka 가 `asend(exc)` 로 넘겨 커밋됐다.
+- 상태 코드는 `RequestContextMiddleware` 가 `http.response.start` 를 보낼 때 `scope["state"]["response_status"]` 에 남기고, provider 가 `Request`(dishka `from_context`)로 읽는다. 응답을 시작하지 못하고 끝난 요청(처리 안 된 예외 → 500)은 롤백.
+- 성공 응답을 **이미 보낸 뒤**의 예외 — `BackgroundTasks` 실패, SSE·스트리밍 도중 실패 — 는 커밋한다. 클라이언트는 이미 성공으로 알고 있다. 스트리밍 엔드포인트는 쓰기를 응답 시작 전에 끝낸다.
+- 커밋은 응답·`BackgroundTasks` **뒤**다(컨테이너가 응답 전송 후 닫힌다) — 그래서 BackgroundTasks 로 넘긴 워커는 행이 안 보이면 다시 시도한다(auth·data·ai·summary CLAUDE.md).
+- **에러 응답에도 남아야 하는 쓰기**(로그인 실패 횟수, refresh token 재사용 감지의 세션 폐기, 이메일 인증 시도 횟수, OAuth state·비밀번호 재설정 토큰 소비, 요약·주제 정리 rate limit)는 전부 Redis 라 이 롤백과 무관하다. 새로 DB 에 이런 기록을 둬야 하면 요청 세션이 아니라 별도 세션(`async_sessionmaker` 로 따로 `begin()`)에서 커밋한다.
+- HTTP 밖에서 같은 컨테이너를 여는 워커(`worker.run_ai_turn`)는 `RequestProvider.db_session` — 스코프가 예외로 끝나면 롤백, 아니면 커밋.
 
 ### 전문 검색 (tsvector)
 

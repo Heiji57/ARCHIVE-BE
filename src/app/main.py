@@ -44,7 +44,11 @@ from app.settings.presentation.router import router as settings_router
 from app.shared.domain.exceptions.base import BaseAppException
 from app.shared.domain.exceptions.external import CacheUnavailableException
 from app.shared.infrastructure.config.settings import get_settings
-from app.shared.infrastructure.container.providers import AppProvider, RequestProvider
+from app.shared.infrastructure.container.providers import (
+    AppProvider,
+    HttpSessionProvider,
+    RequestProvider,
+)
 from app.shared.infrastructure.database import models as _orm_models  # noqa: F401  (FK 대상 등록)
 from app.shared.infrastructure.logger.request_context import (
     REQUEST_ID_HEADER,
@@ -94,8 +98,15 @@ def create_app() -> FastAPI:
     )
 
     # setup_dishka는 앱 시작 전(create_app 단계)에 호출해야 미들웨어 등록 가능
+    # HttpSessionProvider 는 RequestProvider.db_session 을 덮어쓰므로 그 뒤에 둔다 — 응답 상태로
+    # 커밋/롤백을 정한다(shared/infrastructure/database/transaction.py).
     container = make_async_container(
-        AppProvider(), RequestProvider(), CalendarsProvider(), AiProvider(), DataProvider()
+        AppProvider(),
+        RequestProvider(),
+        CalendarsProvider(),
+        AiProvider(),
+        DataProvider(),
+        HttpSessionProvider(),
     )
     setup_dishka(container, app=app)
 

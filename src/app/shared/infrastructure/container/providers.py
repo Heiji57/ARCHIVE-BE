@@ -1,6 +1,7 @@
 from collections.abc import AsyncGenerator
 
-from dishka import Provider, Scope, provide
+from dishka import Provider, Scope, from_context, provide
+from fastapi import Request
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -209,6 +210,10 @@ from app.shared.infrastructure.config.oauth import GoogleCalendarConfig
 from app.shared.infrastructure.config.retrospective import RetrospectiveConfig
 from app.shared.infrastructure.config.settings import AppConfig, get_settings
 from app.shared.infrastructure.config.topic import TopicConfig
+from app.shared.infrastructure.database.transaction import (
+    end_transaction,
+    response_allows_commit,
+)
 from app.todo.application.use_cases.add_calendar_link import AddCalendarLinkUseCase
 from app.todo.application.use_cases.batch_update_todos import BatchUpdateTodosUseCase
 from app.todo.application.use_cases.create_todo import CreateTodoUseCase
@@ -415,6 +420,26 @@ class AppProvider(Provider):
         return EmbeddingService(config.ai)
 
 
+class HttpSessionProvider(Provider):
+    """HTTP 요청의 DB 세션 — `RequestProvider.db_session` 을 덮어쓴다(API 컨테이너에만 등록).
+
+    클라이언트가 받은 상태 코드로 커밋/롤백을 정한다: 성공 응답(2xx/3xx)만 커밋하고, 예외
+    핸들러가 만든 4xx/5xx·검증 실패·처리 안 된 예외는 롤백(database/transaction.py).
+    """
+
+    scope = Scope.REQUEST
+
+    request = from_context(provides=Request, scope=Scope.REQUEST)
+
+    @provide
+    async def db_session(
+        self, factory: async_sessionmaker[AsyncSession], request: Request
+    ) -> AsyncGenerator[AsyncSession, None]:
+        async with factory() as session:
+            yield session
+            await end_transaction(session, commit=response_allows_commit(request.scope))
+
+
 class RequestProvider(Provider):
     """REQUEST scope — 요청마다 생성·소멸하는 의존성."""
 
@@ -423,9 +448,13 @@ class RequestProvider(Provider):
     @provide
     async def db_session(
         self, factory: async_sessionmaker[AsyncSession]
-    ) -> AsyncGenerator[AsyncSession, None]:
-        async with factory.begin() as session:
-            yield session
+    ) -> AsyncGenerator[AsyncSession, BaseException | None]:
+        # HTTP 밖(워커가 같은 컨테이너로 여는 스코프) — 스코프가 예외로 끝나면 롤백.
+        # dishka 는 예외를 throw 가 아니라 yield 의 값으로 넘긴다(database/transaction.py).
+        # HTTP 요청은 HttpSessionProvider 가 이 provider 를 덮어쓴다.
+        async with factory() as session:
+            exc = yield session
+            await end_transaction(session, commit=exc is None)
 
     # ── Repositories ──────────────────────────────────────────────────────────
 
