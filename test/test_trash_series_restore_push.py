@@ -22,10 +22,8 @@ from app.todo.infrastructure.persistence.repositories.todo_repo import TodoRepos
 from app.topic.infrastructure.persistence.repositories.chunk_repo import TodoEmbeddingRepository
 from app.worker.tasks import push_calendars
 
-_TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://ADMIN:heijiADMIN20090220!@localhost:5437/archive",
-)
+# 기본값 없음 — 실수로 개발/운영 DB 에 붙지 않게 TEST_DATABASE_URL 이 없으면 건너뛴다.
+_TEST_DB_URL = os.environ.get("TEST_DATABASE_URL")
 _U = "usr_trash_series_push"
 _RULE = '{"unit": "day", "interval": 1}'
 
@@ -50,6 +48,8 @@ class _Api:
 
 @pytest.fixture
 async def factory():
+    if not _TEST_DB_URL:
+        pytest.skip("TEST_DATABASE_URL 이 없다")
     engine = create_async_engine(_TEST_DB_URL)
     f = async_sessionmaker(engine, expire_on_commit=False)
     try:
