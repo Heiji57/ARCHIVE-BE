@@ -178,6 +178,17 @@ class ITodoRepository(ABC):
         ...
 
     @abstractmethod
+    async def relink_series_exceptions(
+        self, series_id: str, user_id: str, master_google_event_id: str
+    ) -> list[Todo]:
+        """시리즈 base 가 새 Google 일정으로 연동됐을 때(되살린 뒤 첫 push 등) 예외 row 를 잇는다.
+
+        모든 예외 row 의 `master_google_event_id` 스냅샷을 새 gid 로 맞추고, 취소 아닌 row 는
+        push 대기(instance PATCH)로 둔다. 취소 row 는 push 상태를 건드리지 않는다 — 호출자가
+        그 회차 instance 를 지운다. 갱신된 예외 row 전부를 돌려준다(지운 row 제외)."""
+        ...
+
+    @abstractmethod
     async def mark_for_delete(self, todo_id: str, user_id: str) -> None:
         """연동 해제 예약 — status='pending_delete', intent='delete', retry_count=0,
         sync_attempt_id/push_started_at=NULL. google_event_id 보존(삭제 대상 식별용)."""

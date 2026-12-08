@@ -2,7 +2,8 @@
 
 - 시리즈는 base 한 건으로 보이고, base 와 예외 row 가 함께 들어가고 함께 나온다.
 - 지울 때 Google 일정은 지웠으므로, 되살리면 연동 흔적(`google_event_id`)을 비우고
-  자동 보내기 조건(`auto_push_enabled`)이면 새 일정으로 다시 보낸다.
+  자동 보내기 조건(`auto_push_enabled`)이면 새 일정으로 다시 보낸다. 시리즈는 base 만 보내고,
+  예외 row(취소·옮긴 회차)는 base 의 새 gid 가 확정될 때 push 워커(`_finalize`)가 다시 반영한다.
 - 영구 삭제는 `todo_embeddings` 도 지운다(FK 가 없다).
 """
 

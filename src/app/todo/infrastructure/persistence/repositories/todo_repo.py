@@ -437,6 +437,22 @@ class TodoRepository(ITodoRepository):
             {"id": todo_id, "user_id": user_id},
         )
 
+    async def relink_series_exceptions(
+        self, series_id: str, user_id: str, master_google_event_id: str
+    ) -> list[Todo]:
+        result = await self._session.execute(
+            text(
+                "UPDATE todos SET master_google_event_id=:gid, google_event_id=NULL,"
+                " calendar_push_status=CASE WHEN status='cancelled' THEN NULL ELSE 'pending' END,"
+                " push_intent=CASE WHEN status='cancelled' THEN NULL ELSE 'push' END,"
+                " push_retry_count=0, sync_attempt_id=NULL, push_started_at=NULL"
+                " WHERE series_id=:series_id AND user_id=:user_id AND deleted_at IS NULL"
+                f" RETURNING {_TODO_RETURNING}"
+            ),
+            {"series_id": series_id, "user_id": user_id, "gid": master_google_event_id},
+        )
+        return [self._row_to_entity(row) for row in result.all()]
+
     async def mark_for_delete(self, todo_id: str, user_id: str) -> None:
         await self._session.execute(
             text(
