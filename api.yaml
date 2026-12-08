@@ -964,8 +964,10 @@ paths:
       tags: [todos]
       summary: 대시보드 통계 조회
       description: >
-        지정 범위의 Todo 상태 카운트·완료율·태그 분포 + 항상 이번 ISO주 7일 trend +
+        지정 범위의 Todo 상태 카운트·완료율·태그 분포 + 항상 이번 주 7일 trend +
         전체 이력 기반 회고 개수(retro_count)를 한 번에 반환한다. FE 대시보드 전용.
+        "이번 주"는 사용자 설정 주 시작 요일(`week_start` — 월 또는 일) 기준 7일이다
+        (ISO주 고정 아님).
       parameters:
         - in: query
           name: range
@@ -974,7 +976,8 @@ paths:
             enum: [today, week, month, all]
             default: today
           description: >
-            집계 범위. today = 오늘, week = 이번 ISO주(월~일), month = 이번 달,
+            집계 범위. today = 오늘, week = 이번 주(사용자 `week_start` 기준 7일 —
+            월~일 또는 일~토), month = 이번 달,
             all = 전체 기간(2000-01-01 ~ 오늘). all 은 "이미 쌓인" 개수이므로 상한이
             오늘이며, 아직 오지 않은 미래의 반복 Todo 발생은 세지 않는다.
         - in: query
