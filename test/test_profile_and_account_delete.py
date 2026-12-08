@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from PIL import Image
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -239,6 +239,67 @@ async def test_finish_deletion_survives_avatar_storage_failure():
         "usr_p", "old.webp"
     )
     assert sessions.revoked == ["usr_p"] and marker.marked == ["usr_p"]
+
+
+async def test_finish_task_revokes_even_when_avatar_storage_cannot_be_built(monkeypatch):
+    # 저장소를 만들다 실패해도(잘못된 접속 정보) 표식·세션 폐기·외부 토큰 철회는 해야 한다.
+    from contextlib import asynccontextmanager
+
+    from app.shared.infrastructure.config.storage import StorageConfig
+    from app.worker.tasks import account_cleanup as task_mod
+
+    sessions, marker, dispatched = _Sessions(), _Marker(), []
+
+    class _Redis:
+        async def delete(self, *keys):
+            pass
+
+        async def aclose(self):
+            pass
+
+    class _Factory:
+        @asynccontextmanager
+        async def begin(self):
+            yield None
+
+    class _DeletedUsers:
+        def __init__(self, session):
+            pass
+
+        async def is_deleted(self, user_id):
+            return True
+
+    bad = StorageConfig.model_construct(
+        backend="s3",
+        endpoint_url="acct.r2.cloudflarestorage.com",  # 스킴 없음 — boto3 ValueError
+        region="auto",
+        access_key_id="k",
+        secret_access_key=SecretStr("s"),
+        avatar_bucket="avatars",
+        avatar_public_url="https://cdn.example.com",
+        export_bucket="exports",
+    )
+    settings = SimpleNamespace(
+        storage=bad,
+        redis=SimpleNamespace(auth_url="redis://unused"),
+        auth=SimpleNamespace(access_token_expire_minutes=15),
+    )
+    monkeypatch.setattr(task_mod, "get_settings", lambda: settings)
+    monkeypatch.setattr(task_mod, "get_worker_session_factory", lambda: _Factory())
+    monkeypatch.setattr(task_mod, "UserRepository", _DeletedUsers)
+    monkeypatch.setattr(task_mod.Redis, "from_url", lambda *a, **kw: _Redis())
+    monkeypatch.setattr(task_mod, "AuthTokenCache", lambda *a: None)
+    monkeypatch.setattr(task_mod, "SessionService", lambda *a: sessions)
+    monkeypatch.setattr(task_mod, "RedisDeletedAccountMarker", lambda *a: marker)
+    monkeypatch.setattr(
+        task_mod.revoke_account_tokens_task,
+        "apply_async",
+        lambda args, queue: dispatched.append(args),
+    )
+
+    await task_mod.finish_account_deletion_task.run("usr_p", "old.webp", "ref1")
+    assert sessions.revoked == ["usr_p"] and marker.marked == ["usr_p"]
+    assert dispatched == [["ref1"]]
 
 
 async def test_local_avatar_remove_translates_os_errors(tmp_path):

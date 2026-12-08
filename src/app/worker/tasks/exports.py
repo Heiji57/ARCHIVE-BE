@@ -55,8 +55,6 @@ _VISIBILITY_RETRIES = 5
 
 @celery_app.task(name="worker.build_export", bind=True, max_retries=_VISIBILITY_RETRIES)
 async def build_export_task(self: Any, export_id: str) -> None:
-    settings = get_settings()
-    storage = make_export_storage(settings)
     factory = get_worker_session_factory()
     async with factory.begin() as session:
         job = await ExportRepository(session).get(export_id)
@@ -70,7 +68,10 @@ async def build_export_task(self: Any, export_id: str) -> None:
         return
     structlog.contextvars.bind_contextvars(user_id=job.user_id)
     key = f"{job.id}.zip"
+    storage: ExportStorage | None = None
     try:
+        # 저장소도 안에서 만든다 — 만들다 실패해도(잘못된 접속 정보) pending 으로 남지 않게.
+        storage = make_export_storage(get_settings())
         # 임시 디렉토리에 다 만든 뒤 저장소로 넘긴다 — 반쯤 만든 파일이 저장소에 보이지 않게.
         with tempfile.TemporaryDirectory(prefix="export-") as tmp:
             target = Path(tmp) / key
@@ -87,7 +88,8 @@ async def build_export_task(self: Any, export_id: str) -> None:
         # 태스크 최상위 경계 — failed 로 닫는다(pending 으로 남으면 새 요청을 막는다). 올린 뒤
         # ready 저장이 실패했으면 파일을 가리키는 행이 없어 정리되지 않으니 여기서 지운다.
         _log.exception("export.build_failed", export_id=export_id)
-        await _discard(storage, key)
+        if storage is not None:
+            await _discard(storage, key)
         async with factory.begin() as session:
             await ExportRepository(session).save(replace(job, status="failed"))
         return

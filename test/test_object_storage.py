@@ -2,13 +2,14 @@
 
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 from botocore.stub import ANY, Stubber
 from fastapi.responses import FileResponse, RedirectResponse
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from app.auth.infrastructure.storage.avatar_storage import (
     LocalAvatarStorage,
@@ -107,6 +108,23 @@ def test_factories_build_client_from_given_settings() -> None:
         storage=StorageConfig(**{**_S3, "endpoint_url": "https://other.example"})  # type: ignore[arg-type]
     )
     assert make_export_storage(other)._client.meta.endpoint_url == "https://other.example"  # type: ignore[attr-defined]
+
+
+def test_client_construction_errors_become_storage_unavailable() -> None:
+    # 검사를 거치지 않은 설정(model_construct)으로 boto3 의 `ValueError: Invalid endpoint` 를 낸다 —
+    # API DI 에서 500, 워커에서 잡히지 않는 예외가 되지 않게 503 으로.
+    bad = StorageConfig.model_construct(
+        **{**_S3, "endpoint_url": "acct.r2.cloudflarestorage.com", "region": "auto"}
+    )
+    bad.secret_access_key = SecretStr("test-secret")
+    settings = SimpleNamespace(storage=bad)
+    with pytest.raises(StorageUnavailableException) as exc:
+        make_export_storage(settings)  # type: ignore[arg-type]
+    assert isinstance(exc.value.__cause__, ValueError)
+    with pytest.raises(StorageUnavailableException):
+        make_avatar_storage(settings)  # type: ignore[arg-type]
+    with pytest.raises(StorageUnavailableException):
+        make_s3_client(bad)
 
 
 async def test_local_listing_errors_become_storage_unavailable(

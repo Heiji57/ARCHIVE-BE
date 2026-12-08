@@ -22,11 +22,14 @@ from app.auth.infrastructure.external.account_deletion import (
     REVOKE_TOKENS_KEY,
     RedisDeletedAccountMarker,
 )
-from app.auth.infrastructure.storage.avatar_storage import make_avatar_storage
+from app.auth.infrastructure.storage.avatar_storage import (
+    SweepableAvatarStorage,
+    make_avatar_storage,
+)
 from app.data.infrastructure.export.storage import make_export_storage
 from app.data.infrastructure.persistence.repositories.export_repo import ExportRepository
 from app.shared.domain.exceptions.external import StorageUnavailableException
-from app.shared.infrastructure.config.settings import get_settings
+from app.shared.infrastructure.config.settings import AppConfig, get_settings
 from app.user.infrastructure.persistence.account_purge import purge_unlinked_user_data
 from app.user.infrastructure.persistence.repositories.user_repo import UserRepository
 from app.worker.celery_app import celery_app
@@ -86,12 +89,21 @@ async def finish_account_deletion_task(
         await FinishAccountDeletionUseCase(
             SessionService(AuthTokenCache(redis, settings.auth), settings.auth),
             RedisDeletedAccountMarker(redis, settings.auth.access_token_expire_minutes * 60),
-            make_avatar_storage(settings),
+            _avatar_storage_or_none(settings, user_id),
         ).execute(user_id, avatar_key)
     finally:
         await redis.aclose()
     if tokens_ref:
         revoke_account_tokens_task.apply_async(args=[tokens_ref], queue="default")
+
+
+def _avatar_storage_or_none(settings: AppConfig, user_id: str) -> SweepableAvatarStorage | None:
+    # 사진 저장소를 만들지 못해도(잘못된 접속 정보) 토큰 표식·세션 폐기·외부 토큰 철회는 해야 한다.
+    try:
+        return make_avatar_storage(settings)
+    except StorageUnavailableException:
+        _log.warning("account.avatar_storage_unavailable", user_id=user_id, exc_info=True)
+        return None
 
 
 @celery_app.task(

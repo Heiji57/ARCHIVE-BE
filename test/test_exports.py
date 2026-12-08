@@ -3,10 +3,13 @@
 import json
 import os
 import zipfile
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -216,3 +219,51 @@ async def test_empty_scopes_produce_valid_empty_json(factory, tmp_path):
         await build_export(s, job, tmp_path / "e.zip")
     with zipfile.ZipFile(tmp_path / "e.zip") as zf:
         assert json.loads(zf.read("retro.json")) == [] and json.loads(zf.read("ai.json")) == []
+
+
+async def test_build_task_marks_failed_when_storage_cannot_be_built(monkeypatch):
+    # 저장소를 만들다 실패해도(잘못된 접속 정보) pending 으로 남으면 1시간 동안 새 요청이 409.
+    from app.shared.infrastructure.config.storage import StorageConfig
+    from app.worker.tasks import exports as task_mod
+
+    job = ExportJob(
+        id="exp_bad_storage",
+        user_id=_U,
+        scopes=["retro"],
+        format="json",
+        status="pending",
+        created_at=datetime.now(UTC),
+    )
+    saved: list[ExportJob] = []
+
+    class _Repo:
+        def __init__(self, session):
+            pass
+
+        async def get(self, export_id):
+            return job
+
+        async def save(self, j):
+            saved.append(j)
+
+    class _Factory:
+        @asynccontextmanager
+        async def begin(self):
+            yield None
+
+    bad = StorageConfig.model_construct(
+        backend="s3",
+        endpoint_url="acct.r2.cloudflarestorage.com",  # 스킴 없음 — boto3 ValueError
+        region="auto",
+        access_key_id="k",
+        secret_access_key=SecretStr("s"),
+        avatar_bucket="avatars",
+        avatar_public_url="https://cdn.example.com",
+        export_bucket="exports",
+    )
+    monkeypatch.setattr(task_mod, "get_settings", lambda: SimpleNamespace(storage=bad))
+    monkeypatch.setattr(task_mod, "get_worker_session_factory", lambda: _Factory())
+    monkeypatch.setattr(task_mod, "ExportRepository", _Repo)
+
+    await task_mod.build_export_task.run(job.id)
+    assert [j.status for j in saved] == ["failed"]

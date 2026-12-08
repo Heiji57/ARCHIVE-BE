@@ -23,12 +23,21 @@ _NOT_FOUND = {"404", "NoSuchKey", "NotFound"}
 
 def make_s3_client(cfg: StorageConfig) -> Any:
     """새 클라이언트(테스트용) — 앱 코드는 `get_s3_client` 로 같이 쓴다."""
-    return _build(*_connection(cfg))
+    return _create(_build, cfg)
 
 
 def get_s3_client(cfg: StorageConfig) -> Any:
     """넘긴 설정의 클라이언트 — 같은 접속 정보면 프로세스에서 하나를 같이 쓴다."""
-    return _cached(*_connection(cfg))
+    return _create(_cached, cfg)
+
+
+def _create(factory: Callable[..., Any], cfg: StorageConfig) -> Any:
+    try:
+        return factory(*_connection(cfg))
+    except (ValueError, BotoCoreError) as e:
+        # 설정 검사를 지나친 잘못된 접속 정보(boto3 의 `ValueError: Invalid endpoint` 등) — 만들 때
+        # 나는 오류도 다른 저장소 장애처럼 503 으로(API DI 시점의 500, 워커 작업이 멈추는 것 방지).
+        raise _translate(e) from e
 
 
 def _connection(cfg: StorageConfig) -> tuple[str, str, str, str]:
