@@ -1,0 +1,42 @@
+"""access log 의 쿼리 토큰 가리기 — 내보내기 다운로드 URL(`?token=`, 24시간)이 로그에 남지 않게."""
+
+import logging
+
+import pytest
+
+from app.shared.infrastructure.logger.setup import configure_logging, mask_query_secrets
+
+
+def test_mask_query_secrets_hides_only_token_values():
+    assert (
+        mask_query_secrets("/api/v1/exports/exp_1/download?token=eyJ.abc.def")
+        == "/api/v1/exports/exp_1/download?token=***"
+    )
+    assert mask_query_secrets("/x?a=1&token=s3cr3t&b=2") == "/x?a=1&token=***&b=2"
+    assert mask_query_secrets("/x?access_token=s3cr3t#frag") == "/x?access_token=***#frag"
+    # 다른 파라미터·이름이 비슷한 파라미터·경로는 그대로
+    assert mask_query_secrets("/x?mytoken=1&tokens=2") == "/x?mytoken=1&tokens=2"
+    assert mask_query_secrets("/api/v1/todos?date=2026-11-16") == "/api/v1/todos?date=2026-11-16"
+
+
+@pytest.fixture
+def configured():
+    # 호출 단계 전에 — configure_logging 은 루트 핸들러를 갈아 끼워 caplog 핸들러를 떼어 낸다.
+    configure_logging()
+
+
+def test_uvicorn_access_log_line_is_masked(configured, caplog):
+    access = logging.getLogger("uvicorn.access")
+    with caplog.at_level(logging.INFO, logger="uvicorn.access"):
+        # uvicorn 의 access log 호출과 같은 모양
+        access.info(
+            '%s - "%s %s HTTP/%s" %d',
+            "127.0.0.1:5000",
+            "GET",
+            "/api/v1/exports/exp_1/download?token=eyJ.secret.sig",
+            "1.1",
+            200,
+        )
+    message = caplog.records[-1].getMessage()
+    assert "eyJ.secret.sig" not in message
+    assert "/api/v1/exports/exp_1/download?token=***" in message

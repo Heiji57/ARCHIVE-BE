@@ -9,6 +9,7 @@
 """
 import logging
 import os
+import re
 import sys
 
 import structlog
@@ -18,6 +19,28 @@ _CONFIGURED = False
 # INFO 에서 요청 URL 을 통째로 남긴다 — Calendar syncToken/pageToken 같은 쿼리 파라미터가 로그에
 # 새지 않도록 WARNING 이상만.
 _QUIET_LOGGERS = ("httpx", "httpcore")
+
+# 쿼리스트링에 실리는 bearer 값 — 내보내기 다운로드(`/exports/{id}/download?token=`, 24시간 유효)·
+# 메일 구독 해지 링크. uvicorn access log 는 쿼리까지 남기므로 값만 가린다.
+_SECRET_QUERY = re.compile(r"([?&](?:token|access_token)=)[^&#\s\"]*", re.IGNORECASE)
+
+
+def mask_query_secrets(text: str) -> str:
+    """`?token=abc&x=1` → `?token=***&x=1`. 다른 파라미터·경로는 그대로."""
+    return _SECRET_QUERY.sub(r"\1***", text)
+
+
+class _MaskQuerySecretsFilter(logging.Filter):
+    """uvicorn access log 의 토큰을 가린다 — args = (client, method, full_path, ver, status)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                mask_query_secrets(a) if isinstance(a, str) else a for a in record.args
+            )
+        if isinstance(record.msg, str):
+            record.msg = mask_query_secrets(record.msg)
+        return True
 
 
 def configure_logging(level: str | None = None) -> None:
@@ -67,5 +90,8 @@ def configure_logging(level: str | None = None) -> None:
         lg.propagate = True
     for name in _QUIET_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)
+    access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _MaskQuerySecretsFilter) for f in access.filters):
+        access.addFilter(_MaskQuerySecretsFilter())
 
     _CONFIGURED = True
