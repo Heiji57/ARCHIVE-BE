@@ -72,15 +72,14 @@ class BehaviorRepository(IBehaviorRepository):
         ]
         if todo_ids is not None:
             cond.append(AiBehaviorEventModel.todo_id.in_(todo_ids))
-        firsts = dict(
-            (
-                await self._session.execute(
-                    select(AiBehaviorEventModel.todo_id, func.min(AiBehaviorEventModel.created_at))
-                    .where(*cond)
-                    .group_by(AiBehaviorEventModel.todo_id)
-                )
-            ).all()
-        )
+        rows = (
+            await self._session.execute(
+                select(AiBehaviorEventModel.todo_id, func.min(AiBehaviorEventModel.created_at))
+                .where(*cond)
+                .group_by(AiBehaviorEventModel.todo_id)
+            )
+        ).all()
+        firsts: dict[str, datetime] = {str(todo_id): at for todo_id, at in rows}
         if not firsts:
             return
         later = (
