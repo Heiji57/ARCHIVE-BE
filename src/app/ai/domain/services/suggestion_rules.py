@@ -275,7 +275,8 @@ def free_slot_suggestions(
                     ),
                 ),
                 reason_code=reason_code,
-                learned=reason_code != "free_slot",
+                # 학습한 시간대로 칸을 골랐으면 '평소 시간' 문구가 아니어도 학습값이다.
+                learned=profile is not None or length_learned,
                 tag=todo.tag,
             )
         )

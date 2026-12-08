@@ -271,6 +271,16 @@ def test_free_slot_prefers_usual_hour_and_learned_length():
     assert got.reason == "평소 14시쯤 하던 일이에요 · 보통 45분 걸렸어요"
 
 
+def test_free_slot_placed_by_learned_profile_is_learned_even_if_not_usual():
+    """학습한 시간대로 칸을 골랐으면(증거 충분) 평소 시간이 아니어도 learned=true."""
+    hours = [0.0] * 24
+    hours[20] = 10.0  # 일하는 시간 밖 — 고른 칸은 '평소 하던 시간' 이 아니다
+    model = BehaviorModel(hours={"*": hours})
+    todo = TodoSnapshot(id="t1", title="x", date_key="2026-11-16", status="not-start")
+    [got] = free_slot_suggestions([todo], _at(9), _at(18), 60, "Asia/Seoul", _T, model=model)
+    assert got.reason_code == "free_slot" and got.learned
+
+
 def test_estimate_minutes_shrinks_toward_default():
     assert estimate_minutes(BehaviorModel(), "x", 50) == (50, False)
     # 전체 기록이 3건 미만이면 기본값 그대로(1~2건으로 칸 길이를 바꾸지 않는다)
