@@ -17,6 +17,7 @@ from app.ai.domain.exceptions.exceptions import (
     AiScheduleNotFoundException,
     AiSuggestionActionInvalidException,
     AiSuggestionNotFoundException,
+    AiSuggestionStaleException,
     AiToolDisabledException,
     AiUsageLimitExceededException,
 )
@@ -185,6 +186,7 @@ _STATUS_MAP: dict[str, int] = {
     AiProposalNotFoundException.code: 404,
     AiProposalAlreadyAppliedException.code: 409,
     AiProposalStaleException.code: 409,
+    AiSuggestionStaleException.code: 409,
     AiProposalStateInvalidException.code: 409,
     AiProposalItemsInvalidException.code: 422,
     TrashItemNotFoundException.code: 404,

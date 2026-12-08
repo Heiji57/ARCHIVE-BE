@@ -14,6 +14,7 @@ from app.ai.application.ports import CommitPort, TodoPort
 from app.ai.domain.exceptions.exceptions import (
     AiSuggestionActionInvalidException,
     AiSuggestionNotFoundException,
+    AiSuggestionStaleException,
 )
 from app.ai.domain.models.snapshots import TodoSnapshot
 from app.ai.domain.models.suggestion import Suggestion, SuggestionCandidate
@@ -165,11 +166,19 @@ class ApplySuggestionUseCase:
             await self._check_slot_still_free(user_id, suggestion, now or datetime.now(UTC))
         previous = _previous_values(current, patch)
         result_id = await self._svc.todos.apply_patch(user_id, suggestion.todo_id, patch)
+        # 적용 후 값 — 되돌리기 때 지금 값과 비교해 그사이 사용자가 또 고쳤으면 덮지 않는다.
+        applied_todo = await self._svc.todos.get(user_id, result_id)
+        after = _previous_values(applied_todo, patch) if applied_todo else None
         return await self._svc.repo.save(
             replace(
                 suggestion,
                 status="applied",
-                applied={"todo_id": result_id, "previous": previous, "action_index": action_index},
+                applied={
+                    "todo_id": result_id,
+                    "previous": previous,
+                    "after": after,
+                    "action_index": action_index,
+                },
                 updated_at=datetime.now(UTC),
             )
         )
@@ -198,13 +207,24 @@ class UndoSuggestionUseCase:
         self._svc = svc
 
     async def execute(self, user_id: str, suggestion_id: str) -> Suggestion:
-        """적용한 것을 이전 값으로 되돌리고 추천을 다시 보이게 한다."""
+        """적용한 것을 이전 값으로 되돌리고 추천을 다시 보이게 한다.
+
+        적용 뒤 사용자가 그 할 일을 또 고쳤거나 지웠으면 409 AI_SUGGESTION_STALE — 제안 되돌리기와
+        같이 사용자 편집을 덮지 않는다(추천은 applied 그대로).
+        """
         suggestion = await _get(self._svc.repo, user_id, suggestion_id)
         if suggestion.status != "applied" or not suggestion.applied:
             raise AiSuggestionActionInvalidException("Suggestion is not applied.")
-        await self._svc.todos.apply_patch(
-            user_id, suggestion.applied["todo_id"], suggestion.applied["previous"]
-        )
+        todo_id = suggestion.applied["todo_id"]
+        after = suggestion.applied.get("after")
+        if after is not None:  # 적용 후 값을 남기기 전에 적용한 추천은 예전처럼 비교 없이
+            current = await self._svc.todos.get(user_id, todo_id)
+            if current is None or not _same_values(_previous_values(current, after), after):
+                raise AiSuggestionStaleException(
+                    "The todo changed after the suggestion was applied.",
+                    details=[{"todoId": todo_id}],
+                )
+        await self._svc.todos.apply_patch(user_id, todo_id, suggestion.applied["previous"])
         return await self._svc.repo.save(
             replace(suggestion, status="shown", applied=None, updated_at=datetime.now(UTC))
         )
@@ -241,6 +261,18 @@ def _payload(c: SuggestionCandidate) -> dict[str, Any]:
         ),
         "actions": [{"label": a.label, "patch": a.patch} for a in c.actions],
     }
+
+
+def _same_values(current: dict[str, Any], expected: dict[str, Any]) -> bool:
+    """`_previous_values` 모양 두 값이 같은지 — 시각은 표기가 달라도 같은 순간이면 같다."""
+    for key, value in expected.items():
+        now = current.get(key)
+        if key in ("start_time", "end_time") and now is not None and value is not None:
+            if datetime.fromisoformat(now) != datetime.fromisoformat(value):
+                return False
+        elif now != value:
+            return False
+    return True
 
 
 def _previous_values(todo: TodoSnapshot, patch: dict[str, Any]) -> dict[str, Any]:

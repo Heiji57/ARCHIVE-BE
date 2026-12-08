@@ -1493,10 +1493,13 @@ paths:
     post:
       tags: [ai]
       summary: 추천 적용 되돌리기
-      description: 바뀐 필드를 이전 값으로 되돌리고 추천을 다시 보이게(`shown`) 한다.
+      description: |
+        바뀐 필드를 이전 값으로 되돌리고 추천을 다시 보이게(`shown`) 한다.
+        적용 뒤 사용자가 그 할 일을 또 고쳤거나 지웠으면(바뀐 필드가 적용 직후 값과 다르면)
+        `409 AI_SUGGESTION_STALE`(details `[{todoId}]`) — 사용자 편집을 덮지 않고 추천은 `applied` 그대로.
       parameters:
         - { name: suggestion_id, in: path, required: true, schema: { type: string } }
-      x-error-codes: [AI_SUGGESTION_NOT_FOUND, AI_SUGGESTION_ACTION_INVALID]
+      x-error-codes: [AI_SUGGESTION_NOT_FOUND, AI_SUGGESTION_ACTION_INVALID, AI_SUGGESTION_STALE]
       responses:
         "200":
           description: OK
@@ -1512,6 +1515,8 @@ paths:
           $ref: "#/components/responses/Unauthorized_401"
         "404":
           $ref: "#/components/responses/NotFound_404"
+        "409":
+          $ref: "#/components/responses/Conflict_409"
         "422": { $ref: "#/components/responses/ValidationError_422" }
 
   /ai/suggestions/{suggestion_id}/dismiss:
@@ -4763,6 +4768,7 @@ components:
         - `CALENDAR_NAME_DUPLICATE` — 같은 사용자 안에서 캘린더 이름 중복
         - `AI_PROPOSAL_ALREADY_APPLIED` — 이미 적용한 제안
         - `AI_PROPOSAL_STALE` — 적용 전에 대상 할 일이 바뀜. `details` 에 `[{key, todoId}]`
+        - `AI_SUGGESTION_STALE` — 추천을 적용한 뒤 사용자가 그 할 일을 또 고침(또는 지움) — 되돌리지 않음. `details` 에 `[{todoId}]`
         - `AI_PROPOSAL_STATE_INVALID` — 지금 상태에서 할 수 없는 동작(적용 안 한 제안 되돌리기, 넘긴 제안 적용 등)
       content:
         application/json:

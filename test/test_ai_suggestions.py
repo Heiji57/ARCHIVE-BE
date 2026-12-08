@@ -25,6 +25,7 @@ from app.ai.application.use_cases.suggestions import (
 from app.ai.application.use_cases.usage import AiUsageService
 from app.ai.domain.exceptions.exceptions import (
     AiSuggestionActionInvalidException,
+    AiSuggestionStaleException,
     AiUsageLimitExceededException,
 )
 from app.ai.domain.models.snapshots import TodoSnapshot
@@ -244,3 +245,29 @@ async def test_free_slot_in_the_past_is_not_applied(factory):
             await ApplySuggestionUseCase(_svc(s)).execute(
                 _USER, free.id, 0, now=_NOW + timedelta(hours=5)
             )
+
+
+async def test_undo_does_not_overwrite_edits_made_after_apply(factory):
+    day = date(2026, 11, 16)
+    async with factory.begin() as s:
+        got = await GetSuggestionsUseCase(_svc(s)).execute(_USER, day, now=_NOW)
+        overdue = next(g for g in got if g.kind == "overdue")
+        applied = await ApplySuggestionUseCase(_svc(s)).execute(_USER, overdue.id, 0)
+        assert applied.applied["after"]["date_key"] == "2026-11-16"
+        # 적용 뒤 사용자가 그 할 일을 또 옮겼다 — 되돌리기는 그 편집을 덮지 않는다
+        await s.execute(text("UPDATE todos SET date_key='2026-11-20' WHERE id='todo_ai_late'"))
+        with pytest.raises(AiSuggestionStaleException) as ei:
+            await UndoSuggestionUseCase(_svc(s)).execute(_USER, applied.id)
+        assert ei.value.details == [{"todoId": "todo_ai_late"}]
+        assert (await TodoRepository(s).find_by_id("todo_ai_late", _USER)).date_key == "2026-11-20"
+        # 적용 직후 값으로 돌아와 있으면 되돌릴 수 있다
+        await s.execute(text("UPDATE todos SET date_key='2026-11-16' WHERE id='todo_ai_late'"))
+        undone = await UndoSuggestionUseCase(_svc(s)).execute(_USER, applied.id)
+        assert undone.status == "shown"
+        assert (await TodoRepository(s).find_by_id("todo_ai_late", _USER)).date_key == "2026-11-10"
+
+
+def test_suggestion_stale_maps_to_409():
+    from app.shared.infrastructure.errors.handler import to_http_response
+
+    assert to_http_response(AiSuggestionStaleException()).status_code == 409
