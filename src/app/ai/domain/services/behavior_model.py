@@ -14,6 +14,10 @@
 
 되돌림을 이유 없는 넘김만큼만 세는 것은 잘못 누르고 바로 되돌린 것일 수도 있어서다.
 
+`cutoff`(지금 시간대의 시작)를 주면 추천 반응은 그 전 것만 받아들임·버튼 순서·반응 수에 쓰고
+무게도 그 시각 기준으로 잰다 — 같은 시간대 안에서는 하나를 적용·넘겨 통계를 다시 계산해도 남은
+추천의 뽑힌 값이 같다(다음 시간대부터 배운다).
+
 시간대(B)는 끝낸 시각(무게 1)과 시작 시각을 직접 정하거나 옮긴 것(무게 2), 길이(C)는 시간 있는
 할 일을 끝냈거나 시간을 정했을 때의 길이(분). 둘 다 **사용자가 정한 값만** — 추천·제안 적용
 (`source`)이 정한 시각·길이와, 앱이 정한 시각을 사용자가 안 바꾼 채 끝낸 것은 앱이 고른 값이라
@@ -83,15 +87,22 @@ def _net_reactions(events: list[BehaviorEvent]) -> dict[str, _Reaction]:
     return out
 
 
-def build_model(events: list[BehaviorEvent], now: datetime, today: date) -> BehaviorModel:
-    """`today` 는 사용자 tz 오늘 — 그 전날까지 보였는데 반응 없는 추천을 '무시'로 센다."""
+def build_model(
+    events: list[BehaviorEvent], now: datetime, today: date, cutoff: datetime | None = None
+) -> BehaviorModel:
+    """`today` 는 사용자 tz 오늘 — 그 전날까지 보였는데 반응 없는 추천을 '무시'로 센다.
+
+    `cutoff` 는 지금 시간대의 시작(모듈 설명).
+    """
     m = BehaviorModel()
+    ref = cutoff or now
     ordered = sorted(events, key=lambda x: x.created_at)
-    done_at = _done_times(ordered)
-    net = _net_reactions(ordered)
+    settled = [e for e in ordered if cutoff is None or e.created_at < cutoff]
+    done_at = _done_times(settled)
+    net = _net_reactions(settled)
     # 추천마다 마지막 보임·숨김 — 마지막이 숨김이면 사용자가 볼 수 없었으니 '무시'로 세지 않는다.
     last_seen: dict[str, BehaviorEvent] = {}
-    for e in ordered:
+    for e in settled:
         if e.type in ("sugg_shown", "sugg_hidden"):
             last_seen[str(e.data.get("suggestion_id"))] = e
 
@@ -115,7 +126,7 @@ def build_model(events: list[BehaviorEvent], now: datetime, today: date) -> Beha
 
     for r in net.values():
         e, d = r.last, r.last.data
-        w = weight(e.created_at, now)
+        w = weight(e.created_at, ref)
         m.reactions += 1
         if e.type == "sugg_applied":
             bonus = w if _done_after(e, done_at) else 0.0
@@ -135,7 +146,7 @@ def build_model(events: list[BehaviorEvent], now: datetime, today: date) -> Beha
 
     app_timed: set[str] = set()  # 앱이 정한 시각을 사용자가 아직 안 바꾼 할 일
     for e in ordered:
-        w = weight(e.created_at, now)
+        w = weight(e.created_at, ref)
         d = e.data
         if e.type == "todo_retimed":
             if d.get("source"):
@@ -158,7 +169,7 @@ def build_model(events: list[BehaviorEvent], now: datetime, today: date) -> Beha
         day = e.data.get("day")
         if e.type == "sugg_shown" and sid not in net and day and str(day) < today.isoformat():
             for arm in arms(e):
-                arm.neg += _IGNORED_WEIGHT * weight(e.created_at, now)
+                arm.neg += _IGNORED_WEIGHT * weight(e.created_at, ref)
     return m
 
 

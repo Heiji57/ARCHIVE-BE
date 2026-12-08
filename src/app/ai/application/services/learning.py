@@ -1,16 +1,17 @@
 """행동 학습 — 기록 남기기, 통계(모델) 꺼내기, 지우기.
 
 - 학습을 끄면(`ai_settings.learning_enabled = false`) 기록을 남기지 않고 모델도 쓰지 않는다.
-- 통계는 `ai_user_models` 에 캐시한다. 계산할 때 본 기록 서명(건수:마지막 id)과 지금 서명이
-  다르면(기록이 늘었거나 지워짐) 최근 `EVENT_RETENTION_DAYS` 기록으로 다시 계산한다. 서명은
-  기록보다 **먼저** 읽는다 — 그 사이 들어온 기록은 다음에 서명이 달라 다시 계산된다(놓치지 않음).
-  기록을 남길 때 캐시 행을 건드리지 않아 동시 요청끼리 행 잠금·교착이 없다. 감쇠·'무시' 판정이
-  날짜에 따라 바뀌므로 `_MAX_AGE` 가 지나도 다시 계산한다.
+- 통계는 `ai_user_models` 에 캐시한다. 캐시 키 = 계산할 때 본 기록 서명(건수:마지막 id) + 지금
+  시간대 시작(`cache_key`) — 기록이 늘었거나 지워졌거나 시간대가 바뀌면 최근 `EVENT_RETENTION_DAYS`
+  기록으로 다시 계산한다. 추천 반응은 시간대 시작 전 것만 순위에 쓴다(`build_model(cutoff=)` — 같은
+  시간대 안에서 남은 추천이 흔들리지 않게). 서명은 기록보다 **먼저** 읽는다 — 그 사이 들어온
+  기록은 다음에 서명이 달라 다시 계산된다(놓치지 않음). 기록을 남길 때 캐시 행을 건드리지 않아
+  동시 요청끼리 행 잠금·교착이 없다. `_MAX_AGE` 가 지나도 다시 계산한다.
 - 추천·제안 적용이 바꾼 할 일 기록에는 `source` 를 붙이고, 되돌리면 그 기록을 지운다.
 """
 
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -24,7 +25,7 @@ from app.ai.domain.models.learning import (
 from app.ai.domain.models.snapshots import TodoSnapshot
 from app.ai.domain.repositories.repository import IAiSettingsRepository, IBehaviorRepository
 from app.ai.domain.services.behavior_model import build_model, learning_metrics
-from app.ai.domain.services.suggestion_ranker import context_of
+from app.ai.domain.services.suggestion_ranker import context_of, slot_start
 
 _MAX_AGE = timedelta(hours=6)
 _METRICS_DAYS = 30
@@ -84,27 +85,35 @@ class LearningService:
         학습을 껐어도 지운다(켜 둔 동안 남긴 기록일 수 있다)."""
         await self._repo.delete_by_source(user_id, source, todo_ids)
 
-    async def model(self, user_id: str, today: date, now: datetime) -> BehaviorModel | None:
-        """학습을 껐으면 None. 기록 서명이 바뀌었거나 오래됐으면 다시 계산해 저장한다."""
+    async def model(self, user_id: str, local_now: datetime) -> BehaviorModel | None:
+        """학습을 껐으면 None. `local_now` = 사용자 tz 의 지금(aware).
+
+        기록 서명이나 시간대가 바뀌었거나 오래됐으면 다시 계산해 저장한다."""
         if not await self.enabled(user_id):
             return None
+        now = local_now.astimezone(UTC)
+        cutoff = slot_start(local_now)
         signature = await self._repo.event_signature(user_id)  # 기록보다 먼저
+        key = cache_key(signature, cutoff)
         cached = await self._repo.find_model(user_id)
         if cached is not None:
             model, computed_at, seen = cached
-            if seen == signature and now - computed_at < _MAX_AGE:
+            if seen == key and now - computed_at < _MAX_AGE:
                 return model
+        # 보관 기간도 시간대 시작 기준 — 같은 시간대 안에서 다시 계산해도 같은 통계.
         events = await self._repo.list_events_since(
-            user_id, now - timedelta(days=EVENT_RETENTION_DAYS)
+            user_id, cutoff - timedelta(days=EVENT_RETENTION_DAYS)
         )
-        model = build_model(events, now, today)
-        await self._repo.save_model(user_id, model, now, signature)
+        model = build_model(events, now, local_now.date(), cutoff=cutoff)
+        await self._repo.save_model(user_id, model, now, key)
         return model
 
-    async def metrics(self, user_id: str, today: date, now: datetime) -> LearningMetrics:
+    async def metrics(self, user_id: str, local_now: datetime) -> LearningMetrics:
         enabled = await self.enabled(user_id)
-        model = await self.model(user_id, today, now) if enabled else None
-        events = await self._repo.list_events_since(user_id, now - timedelta(days=_METRICS_DAYS))
+        model = await self.model(user_id, local_now) if enabled else None
+        events = await self._repo.list_events_since(
+            user_id, local_now.astimezone(UTC) - timedelta(days=_METRICS_DAYS)
+        )
         return learning_metrics(events, enabled, ready=bool(model and model.can_rank))
 
     async def reset(self, user_id: str) -> None:
@@ -171,6 +180,11 @@ class LearningService:
                 },
                 todo_id=after.id,
             )
+
+
+def cache_key(signature: str, cutoff: datetime) -> str:
+    """캐시 키 — 기록 서명 + 시간대 시작(epoch 초). 시간대가 바뀌면 다시 계산한다."""
+    return f"{signature}@{int(cutoff.timestamp())}"
 
 
 def _clock(todo: TodoSnapshot, tz: ZoneInfo) -> time | None:

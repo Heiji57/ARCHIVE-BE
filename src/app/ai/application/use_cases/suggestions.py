@@ -102,7 +102,7 @@ class GetSuggestionsUseCase:
     ) -> list[Suggestion]:
         settings, tz = await self._svc.context(user_id)
         now = (now or datetime.now(UTC)).astimezone(tz)
-        model = await self._svc.learning.model(user_id, now.date(), now.astimezone(UTC))
+        model = await self._svc.learning.model(user_id, now)
         candidates = await self._candidates(user_id, day, now, settings, tz, model)
         ranked = model is not None and model.can_rank
         hidden_by_rank: set[tuple[str, str]] = set()

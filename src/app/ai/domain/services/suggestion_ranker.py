@@ -3,8 +3,9 @@
 - 받아들일 확률(A): 톰슨 샘플링. 종류 팔의 평균을 사전값(무게 2)으로 둔 상황 팔
   Beta(α, β) 에서 하나 뽑는다. 뽑은 값이 `HIDE_BELOW` 보다 작으면 이번엔 숨긴다 — 자주 넘긴
   종류도 가끔 다시 보여(탐색) "한 번 넘기면 영원히 안 나옴" 을 막는다. 씨앗은 (사용자, 날짜,
-  시간대, 종류, 할 일) — 후보마다 따로라, 같은 시간대 안에서는 새로 고치거나 다른 추천을
-  누르거나 해도 남은 추천의 뽑힌 값이 흔들리지 않는다.
+  시간대, 종류, 할 일) — 후보마다 따로라 다른 후보가 빠져도 그 후보의 뽑힌 값은 같다. 통계도
+  시간대 시작(`slot_start`) 전 반응으로만 만들어(`build_model(cutoff=)`) 같은 시간대 안에서는
+  새로 고치거나 다른 추천을 적용·넘겨도 Beta 가 같다 — 둘이 함께 "남은 추천은 그대로" 를 지킨다.
 - 시간대(B): 태그별 24시간 분포를 전체 분포 쪽으로 당긴 것(디리클레, 무게 5). 증거가
   `MIN_HOUR_EVIDENCE` 보다 적으면 쓰지 않는다(앞에서부터 찾기 그대로).
 - 길이(C): (n × 중앙값 + 3 × 기본값) / (n + 3) — 태그는 전체 추정 쪽으로 다시 당긴다.
@@ -41,6 +42,14 @@ def context_of(local_now: datetime) -> dict[str, str]:
         "wk": "weekend" if local_now.weekday() >= 5 else "weekday",
         "dp": daypart(local_now.hour),
     }
+
+
+def slot_start(local_now: datetime) -> datetime:
+    """지금 시간대(오전 0시·오후 12시·저녁 18시, 사용자 tz)의 시작.
+
+    이 시각 전 반응으로만 순위를 낸다."""
+    start = {"morning": 0, "afternoon": 12, "evening": 18}[daypart(local_now.hour)]
+    return local_now.replace(hour=start, minute=0, second=0, microsecond=0)
 
 
 def rank_seed(user_id: str, day: str, ctx: dict[str, str]) -> str:

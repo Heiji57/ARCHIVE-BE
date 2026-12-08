@@ -1,7 +1,7 @@
 """AI 사용량 — 사용자별 하루·한 달 요청 수(사용자 tz 날짜). 규칙 기반 추천은 세지 않는다."""
 
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 from app.ai.application.services.learning import LearningService
@@ -24,9 +24,12 @@ class AiUsageService:
         self._day_limit = day_limit
         self._month_limit = month_limit
 
-    async def today_key(self, user_id: str, now: datetime | None) -> str:
+    async def tz(self, user_id: str) -> ZoneInfo:
         user = await self._user_repo.find_by_id(user_id)
-        tz = ZoneInfo(user.timezone if user else "UTC")
+        return ZoneInfo(user.timezone if user else "UTC")
+
+    async def today_key(self, user_id: str, now: datetime | None) -> str:
+        tz = await self.tz(user_id)
         return (now or datetime.now(UTC)).astimezone(tz).date().isoformat()
 
     async def report(self, user_id: str, now: datetime | None = None) -> AiUsageReport:
@@ -67,5 +70,5 @@ class GetAiUsageUseCase:
         """사용량 + 최근 30일 추천 효과(보임·적용·넘김·되돌림·적용 후 그날 끝냄)."""
         now = now or datetime.now(UTC)
         report = await self._usage.report(user_id, now)
-        today = date.fromisoformat(await self._usage.today_key(user_id, now))
-        return replace(report, learning=await self._learning.metrics(user_id, today, now))
+        local_now = now.astimezone(await self._usage.tz(user_id))
+        return replace(report, learning=await self._learning.metrics(user_id, local_now))

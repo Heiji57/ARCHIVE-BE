@@ -178,13 +178,14 @@ class IBehaviorRepository(ABC):
 
     @abstractmethod
     async def find_model(self, user_id: str) -> tuple[BehaviorModel, datetime, str] | None:
-        """(모델, 계산 시각, 계산할 때의 기록 서명) 또는 없으면 None."""
+        """(모델, 계산 시각, 캐시 키) 또는 없으면 None."""
         ...
 
     @abstractmethod
     async def save_model(
         self, user_id: str, model: BehaviorModel, computed_at: datetime, signature: str
     ) -> None:
+        """`signature` = 캐시 키(기록 서명 + 시간대)."""
         ...
 
     @abstractmethod

@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from test_ai_suggestions import _svc  # 같은 배선(학습 포함)을 쓴다
 
 import app.shared.infrastructure.database.models  # noqa: F401  (FK 대상 테이블 등록)
-from app.ai.application.services.learning import LearningService, event_context
+from app.ai.application.services.learning import LearningService, cache_key, event_context
 from app.ai.application.use_cases.ai_settings import AiSettingsUseCase
 from app.ai.application.use_cases.suggestions import (
     ApplySuggestionUseCase,
@@ -36,11 +36,13 @@ from app.ai.domain.models.snapshots import TodoSnapshot
 from app.ai.domain.models.suggestion import SuggestionAction, SuggestionCandidate
 from app.ai.domain.services.behavior_model import build_model, learning_metrics
 from app.ai.domain.services.suggestion_ranker import (
+    accept_params,
     context_of,
     estimate_minutes,
     hour_profile,
     rank,
     rank_seed,
+    slot_start,
 )
 from app.ai.domain.services.suggestion_rules import (
     find_free_slots,
@@ -56,6 +58,7 @@ _SEOUL = ZoneInfo("Asia/Seoul")
 _T = texts("ko")
 _NOW = datetime(2026, 11, 16, 1, 0, tzinfo=UTC)  # KST 10:00 월요일
 _TODAY = date(2026, 11, 16)
+_LOCAL_NOW = _NOW.astimezone(_SEOUL)
 
 
 def _ev(type_, days_ago=0.0, tid=None, **data):
@@ -250,6 +253,45 @@ def test_rank_draw_does_not_depend_on_other_candidates():
         full = [c.todo_id for c in rank(cands, m, _CTX, seed)]
         rest = [c.todo_id for c in rank(cands[1:], m, _CTX, seed)]
         assert rest == [t for t in full if t != "o0"]
+
+
+def _reacted_24():
+    """반응 24건 — 빈 칸 적용 20, 지난 마감 '지금 아님' 넘김 4(모두 며칠 전, 평일 오전)."""
+    out = [_ev("sugg_applied", 5, suggestion_id=f"a{i}", kind="free_slot", action="schedule",
+               day="2026-11-11", ctx=_CTX) for i in range(20)]
+    out += [_ev("sugg_dismissed", 3, suggestion_id=f"d{i}", kind="overdue", reason="not_now",
+                day="2026-11-13", ctx=_CTX) for i in range(4)]
+    return out
+
+
+def test_reaction_in_current_slot_does_not_move_other_draws():
+    """같은 시간대 안에서 하나를 넘겨도 남은 추천의 노출은 그대로 — 반응은 다음 시간대부터 쓴다."""
+    local = _NOW.astimezone(_SEOUL)
+    cut = slot_start(local)
+    assert cut == datetime(2026, 11, 16, 0, 0, tzinfo=_SEOUL)
+    cands = [_cand("overdue", f"todo{j}") for j in range(40)]
+    seed = rank_seed("u1", "2026-11-16", _CTX)
+    base = _reacted_24()
+    m1 = build_model(base, _NOW, _TODAY, cutoff=cut)
+    dismissed = BehaviorEvent("sugg_dismissed", _NOW + timedelta(minutes=5), None, {
+        "suggestion_id": "today1", "kind": "overdue", "reason": "not_needed",
+        "day": "2026-11-16", "ctx": _CTX})
+    later = _NOW + timedelta(minutes=10)
+    m2 = build_model([*base, dismissed], later, _TODAY, cutoff=cut)
+    assert accept_params(m1, "overdue", _CTX) == accept_params(m2, "overdue", _CTX)
+    k1 = [c.todo_id for c in rank(cands, m1, _CTX, seed)]
+    k2 = [c.todo_id for c in rank(cands, m2, _CTX, seed)]
+    assert k1 == k2 and 0 < len(k1) < 40
+    # 다음 시간대(오후)에는 넘김이 반영된다
+    pm = datetime(2026, 11, 16, 13, 0, tzinfo=_SEOUL)
+    m3 = build_model([*base, dismissed], pm.astimezone(UTC), _TODAY, cutoff=slot_start(pm))
+    assert m3.accept["overdue"].neg > m2.accept["overdue"].neg
+
+
+def test_slot_start():
+    assert slot_start(datetime(2026, 11, 16, 11, 59, tzinfo=_SEOUL)).hour == 0
+    assert slot_start(datetime(2026, 11, 16, 12, 0, tzinfo=_SEOUL)).hour == 12
+    assert slot_start(datetime(2026, 11, 16, 23, 5, tzinfo=_SEOUL)).hour == 18
 
 
 def test_hidden_suggestion_is_not_ignored_until_shown_again():
@@ -467,6 +509,12 @@ async def factory():
     await engine.dispose()
 
 
+async def _cache_model(repo: BehaviorRepository, model: BehaviorModel) -> None:
+    """지금 기록·_NOW 시간대의 캐시로 저장 — 다음 추천이 이 통계를 그대로 쓴다."""
+    sig = await repo.event_signature(_USER)
+    await repo.save_model(_USER, model, _NOW, cache_key(sig, slot_start(_LOCAL_NOW)))
+
+
 async def _events(s) -> list[tuple[str, str | None]]:
     rows = await s.execute(
         text(
@@ -506,12 +554,18 @@ async def test_records_reactions_and_todo_changes(factory):
         repo = BehaviorRepository(s)
         cached = await repo.find_model(_USER)
         # 추천 때 계산 → 그 뒤 적용·넘김 기록으로 서명이 달라졌다(다시 계산해야 함)
-        assert cached is not None and cached[2] != await repo.event_signature(_USER)
-        model = await LearningService(repo, AiSettingsRepository(s)).model(_USER, _TODAY, _NOW)
+        assert cached is not None and not cached[2].startswith(
+            await repo.event_signature(_USER) + "@"
+        )
+        # 반응은 다음 시간대부터 순위에 쓴다 — 넘김은 실제 시각에 남으니 그 뒤 시간대로 본다
+        later = (datetime.now(UTC) + timedelta(days=1)).astimezone(_SEOUL)
+        model = await LearningService(repo, AiSettingsRepository(s)).model(_USER, later)
         assert model.deferrals == {}  # 추천대로 옮긴 것은 미룸이 아니다
         assert model.reactions == 2
         cached = await repo.find_model(_USER)
-        assert cached is not None and cached[2] == await repo.event_signature(_USER)
+        assert cached is not None and cached[2].startswith(
+            await repo.event_signature(_USER) + "@"
+        )
 
 
 async def test_drop_goes_to_trash_and_undo_restores(factory):
@@ -583,9 +637,8 @@ async def test_rule_dropout_is_not_hidden_but_rank_hide_is(factory):
             )
         )
         # 지난 마감 종류를 거의 늘 숨기는 통계(반응 충분) — 캐시를 지금 서명으로 저장
-        repo = BehaviorRepository(s)
         low = BehaviorModel(accept={"overdue": Arm(0, 5000)}, reactions=100)
-        await repo.save_model(_USER, low, _NOW, await repo.event_signature(_USER))
+        await _cache_model(BehaviorRepository(s), low)
     for _ in range(2):  # 두 번 불러도 한 번만 남긴다
         async with factory.begin() as s:
             got = await GetSuggestionsUseCase(_svc(s)).execute(_USER, _TODAY, now=_NOW)
@@ -595,9 +648,8 @@ async def test_rule_dropout_is_not_hidden_but_rank_hide_is(factory):
         assert events.count(("sugg_hidden", "todo_lr_late")) == 1
         assert ("sugg_hidden", "todo_lr_free") not in events
         # 다시 잘 받아들이는 통계 → 다시 보이고 sugg_shown 이 또 남는다
-        repo = BehaviorRepository(s)
         high = BehaviorModel(accept={"overdue": Arm(5000, 0)}, reactions=100)
-        await repo.save_model(_USER, high, _NOW, await repo.event_signature(_USER))
+        await _cache_model(BehaviorRepository(s), high)
     async with factory.begin() as s:
         got = await GetSuggestionsUseCase(_svc(s)).execute(_USER, _TODAY, now=_NOW)
         [overdue] = got
@@ -636,7 +688,7 @@ async def test_payload_update_does_not_overwrite_concurrent_apply(factory):
 async def test_new_event_after_recompute_is_not_lost(factory):
     async with factory.begin() as s:
         learning = LearningService(BehaviorRepository(s), AiSettingsRepository(s))
-        await learning.model(_USER, _TODAY, _NOW)
+        await learning.model(_USER, _LOCAL_NOW)
     async with factory.begin() as s:  # 계산 뒤 들어온 기록
         await BehaviorRepository(s).add_event(
             _USER,
@@ -645,7 +697,7 @@ async def test_new_event_after_recompute_is_not_lost(factory):
         )
     async with factory.begin() as s:
         learning = LearningService(BehaviorRepository(s), AiSettingsRepository(s))
-        model = await learning.model(_USER, _TODAY, _NOW)  # 6시간 안이어도 다시 계산
+        model = await learning.model(_USER, _LOCAL_NOW)  # 6시간 안이어도 다시 계산
         assert model.deferrals == {"todo_lr_late": 1}
 
 
@@ -683,7 +735,7 @@ async def test_learning_off_records_nothing_and_reset_clears(factory):
         await AiSettingsUseCase(AiSettingsRepository(s)).patch(_USER, {"learning_enabled": False})
     async with factory.begin() as s:
         svc = _svc(s)
-        assert await svc.learning.model(_USER, _TODAY, _NOW) is None
+        assert await svc.learning.model(_USER, _LOCAL_NOW) is None
         await svc.learning.reset(_USER)
         got = await GetSuggestionsUseCase(svc).execute(_USER, _TODAY + timedelta(days=1),
                                                        now=_NOW + timedelta(days=1))
@@ -717,3 +769,51 @@ async def test_usage_learning_metrics(factory):
     assert (m.shown, m.applied, m.undone, m.dismissed) == (2, 0, 1, 0)
     resp = LearningMetricsResponse.from_metrics(m)
     assert (resp.accept_rate, resp.undo_rate) == (0.0, 1.0)  # 되돌림 / (적용 + 되돌림)
+
+
+async def test_acting_on_one_suggestion_keeps_others_in_same_slot(factory, monkeypatch):
+    """반응 24건(지난 마감 넘김 4) — 지난 마감 하나를 넘겨도 같은 시간대 안에서 남은 지난 마감
+    추천은 그대로 보인다(통계가 다시 계산돼도 이번 시간대 반응은 다음 시간대부터)."""
+    import app.ai.application.use_cases.suggestions as sugg_mod
+
+    clock = {"now": _NOW}
+    real = sugg_mod.event_context
+    monkeypatch.setattr(
+        sugg_mod, "event_context", lambda tz, now=None: real(tz, now or clock["now"])
+    )
+    async with factory.begin() as s:
+        values = ", ".join(
+            f"('todo_lr_o{i:02d}', :u, '밀린 일 {i}', 'not-start', '2026-11-{1 + i % 9:02d}',"
+            " now(), '{}')"
+            for i in range(19)
+        )
+        await s.execute(
+            text(
+                "INSERT INTO todos (id, user_id, title, status, date_key, created_at, tags)"
+                f" VALUES {values}"
+            ),
+            {"u": _USER},
+        )
+        repo = BehaviorRepository(s)
+        for e in _reacted_24():
+            await repo.add_event(_USER, e)
+
+    async def visible(at: datetime):
+        async with factory.begin() as s:
+            got = await GetSuggestionsUseCase(_svc(s)).execute(_USER, _TODAY, now=at)
+        return {g.todo_id: g for g in got if g.kind == "overdue"}
+
+    first = await visible(_NOW)
+    assert 0 < len(first) < 20  # 일부만 보인다(순위 학습 중)
+    target = sorted(first)[0]
+    clock["now"] = _NOW + timedelta(minutes=5)
+    async with factory.begin() as s:
+        await DismissSuggestionUseCase(_svc(s)).execute(_USER, first[target].id, "not_needed")
+    second = await visible(_NOW + timedelta(minutes=10))
+    assert set(second) == set(first) - {target}
+    # 다음 시간대에는 넘김을 배운다
+    async with factory.begin() as s:
+        learning = LearningService(BehaviorRepository(s), AiSettingsRepository(s))
+        am = await learning.model(_USER, _LOCAL_NOW + timedelta(minutes=10))
+        pm = await learning.model(_USER, _LOCAL_NOW + timedelta(hours=3))
+    assert pm.accept["overdue"].neg > am.accept["overdue"].neg
