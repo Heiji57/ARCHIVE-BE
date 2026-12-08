@@ -291,9 +291,8 @@ async def test_build_task_marks_failed_when_storage_cannot_be_built(monkeypatch)
 async def test_worker_does_not_turn_a_stuck_export_ready(factory, monkeypatch, tmp_path):
     """조회가 이미 failed 로 보여 준 멈춘 작업(1시간 넘게 pending)을 워커가 뒤늦게 ready 로 바꾸지
     않는다 — 시작 때 멈췄으면 만들지 않고, 만드는 사이 1시간을 넘기거나 닫혔으면 파일을 지운다."""
-    from app.worker.tasks import exports as task_mod
-
     from app.data.infrastructure.export.storage import LocalExportStorage
+    from app.worker.tasks import exports as task_mod
 
     monkeypatch.setattr(task_mod, "get_worker_session_factory", lambda: factory)
     monkeypatch.setattr(
