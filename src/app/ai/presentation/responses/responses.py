@@ -74,8 +74,9 @@ class LearningMetricsResponse(BaseModel):
     dismissed: int
     undone: int
     done_after_apply: int = Field(serialization_alias="doneAfterApply")
+    # 반응 수는 추천마다 마지막 반응 하나(적용 → 되돌림이면 되돌림만)
     accept_rate: float | None = Field(serialization_alias="acceptRate")  # 적용 / 보임
-    undo_rate: float | None = Field(serialization_alias="undoRate")  # 되돌림 / 적용
+    undo_rate: float | None = Field(serialization_alias="undoRate")  # 되돌림 / (적용 + 되돌림)
     done_after_apply_rate: float | None = Field(serialization_alias="doneAfterApplyRate")
 
     model_config = {"populate_by_name": True}
@@ -94,7 +95,7 @@ class LearningMetricsResponse(BaseModel):
             undone=m.undone,
             done_after_apply=m.done_after_apply,
             accept_rate=ratio(m.applied, m.shown),
-            undo_rate=ratio(m.undone, m.applied),
+            undo_rate=ratio(m.undone, m.applied + m.undone),
             done_after_apply_rate=ratio(m.done_after_apply, m.applied),
         )
 

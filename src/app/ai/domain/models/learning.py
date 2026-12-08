@@ -65,7 +65,7 @@ class BehaviorModel:
     - hours: 태그("*" = 전체)별 24시간 가중치 — 할 일을 하는 시간대.
     - minutes: 태그("*" = 전체)별 걸린 시간(분) 목록 — 길이 추정(중앙값).
     - deferrals: 할 일 id 별 최근 30일 뒤로 미룬 횟수.
-    - reactions: 추천에 대한 반응 수(보임 제외, 무게 없이) — MIN_EVENTS_TO_RANK 와 비교.
+    - reactions: 반응한 추천 수(추천마다 마지막 반응 하나, 무게 없이) — MIN_EVENTS_TO_RANK 와 비교.
     """
 
     accept: dict[str, Arm] = field(default_factory=dict)

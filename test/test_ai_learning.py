@@ -34,7 +34,7 @@ from app.ai.domain.models.learning import (
 )
 from app.ai.domain.models.snapshots import TodoSnapshot
 from app.ai.domain.models.suggestion import SuggestionAction, SuggestionCandidate
-from app.ai.domain.services.behavior_model import build_model
+from app.ai.domain.services.behavior_model import build_model, learning_metrics
 from app.ai.domain.services.suggestion_ranker import (
     context_of,
     estimate_minutes,
@@ -102,14 +102,52 @@ def test_mark_done_apply_is_not_done_after_apply():
     assert build_model(events, _NOW, _TODAY).accept["commit_match"].pos == pytest.approx(1.0)
 
 
-def test_undo_cancels_apply_and_counts_against():
+def test_undo_cancels_apply_and_counts_mildly_against():
     events = [
         _ev("sugg_applied", suggestion_id="s1", kind="free_slot", action="schedule",
             todo_id="t1", day="2026-11-16", ctx=_CTX),
         _ev("sugg_undone", suggestion_id="s1", kind="free_slot", day="2026-11-16", ctx=_CTX),
     ]
-    arm = build_model(events, _NOW, _TODAY).accept["free_slot"]
-    assert (arm.pos, arm.neg) == (pytest.approx(0.0), pytest.approx(1.0))
+    m = build_model(events, _NOW, _TODAY)
+    arm = m.accept["free_slot"]
+    assert (arm.pos, arm.neg) == (pytest.approx(0.0), pytest.approx(0.5))
+    assert m.actions == {} and m.reactions == 1  # 적용은 없던 일, 반응은 하나
+
+
+def test_undo_cancels_its_own_apply_across_dayparts():
+    """11:50 에 적용하고 12:10 에 되돌림 — 적용한 상황(오전) 팔에서 지우고, 버튼 무게·끝냄 보너스도
+    남지 않는다(오후 팔은 건드리지 않음)."""
+    am, pm = {"wk": "weekday", "dp": "morning"}, {"wk": "weekday", "dp": "afternoon"}
+    now = datetime(2026, 11, 16, 3, 10, tzinfo=UTC)  # KST 12:10
+    events = [
+        BehaviorEvent("sugg_applied", now - timedelta(minutes=20), "t1", {
+            "suggestion_id": "s1", "kind": "overdue", "action": "to_today", "todo_id": "t1",
+            "day": "2026-11-16", "ctx": am}),
+        BehaviorEvent("todo_done", now - timedelta(minutes=10), "t1",
+                      {"hour": 12, "day": "2026-11-16"}),  # 적용 뒤 끝냄(보너스 후보)
+        BehaviorEvent("sugg_undone", now, "t1", {
+            "suggestion_id": "s1", "kind": "overdue", "day": "2026-11-16", "ctx": pm}),
+    ]
+    m = build_model(events, now, _TODAY)
+    morning = m.accept["overdue|weekday|morning"]
+    assert morning.pos == pytest.approx(0.0) and morning.neg == pytest.approx(0.5)
+    assert "overdue|weekday|afternoon" not in m.accept
+    assert m.accept["overdue"].pos == pytest.approx(0.0)
+    assert m.actions.get("overdue", {}).get("to_today", 0.0) == 0.0
+
+
+def test_reapply_after_undo_counts_once():
+    events = [
+        _ev("sugg_applied", 0.02, suggestion_id="s1", kind="overdue", action="to_today",
+            todo_id="t1", day="2026-11-16", ctx=_CTX),
+        _ev("sugg_undone", 0.01, suggestion_id="s1", kind="overdue", day="2026-11-16", ctx=_CTX),
+        _ev("sugg_applied", suggestion_id="s1", kind="overdue", action="to_tomorrow",
+            todo_id="t1", day="2026-11-16", ctx=_CTX),
+    ]
+    m = build_model(events, _NOW, _TODAY)
+    arm = m.accept["overdue"]
+    assert (arm.pos, arm.neg) == (pytest.approx(1.0, rel=1e-3), pytest.approx(0.0))
+    assert set(m.actions["overdue"]) == {"to_tomorrow"} and m.reactions == 1
 
 
 def test_hours_minutes_and_deferrals():
@@ -335,6 +373,26 @@ def test_context_of():
         "wk": "weekend",
         "dp": "evening",
     }
+
+
+# ── 효과 지표 ─────────────────────────────────────────────────────────────────
+
+
+def test_metrics_count_each_suggestion_once_net_of_undo():
+    def r(type_, minutes, sid, **kw):
+        return _ev(type_, minutes / 1440, suggestion_id=sid, kind="overdue",
+                   day="2026-11-16", ctx=_CTX, **kw)
+
+    events = [
+        r("sugg_shown", 10, "s1"), r("sugg_applied", 9, "s1", todo_id="t1"),
+        r("sugg_undone", 8, "s1"), r("sugg_applied", 7, "s1", todo_id="t1"),  # 다시 적용
+        r("sugg_shown", 10, "s2"), r("sugg_applied", 9, "s2", todo_id="t2"),
+        r("sugg_undone", 8, "s2"),  # 되돌리고 끝
+        r("sugg_shown", 10, "s3"), r("sugg_dismissed", 9, "s3"),
+    ]
+    m = learning_metrics(events, True, False)
+    assert (m.shown, m.applied, m.undone, m.dismissed) == (3, 1, 1, 1)
+    assert m.applied <= m.shown
 
 
 # ── DB 흐름 ───────────────────────────────────────────────────────────────────
@@ -607,6 +665,7 @@ async def test_learning_off_records_nothing_and_reset_clears(factory):
 async def test_usage_learning_metrics(factory):
     from app.ai.application.use_cases.usage import AiUsageService, GetAiUsageUseCase
     from app.ai.infrastructure.persistence.repositories.suggestion_repo import AiUsageRepository
+    from app.ai.presentation.responses.responses import LearningMetricsResponse
     from app.user.infrastructure.persistence.repositories.user_repo import UserRepository
 
     async with factory.begin() as s:
@@ -624,4 +683,7 @@ async def test_usage_learning_metrics(factory):
         )
     m = report.learning
     assert m is not None and m.enabled and not m.ready
-    assert (m.shown, m.applied, m.undone, m.dismissed) == (2, 1, 1, 0)
+    # 적용 → 되돌림은 '되돌림' 하나(적용으로 세지 않는다)
+    assert (m.shown, m.applied, m.undone, m.dismissed) == (2, 0, 1, 0)
+    resp = LearningMetricsResponse.from_metrics(m)
+    assert (resp.accept_rate, resp.undo_rate) == (0.0, 1.0)  # 되돌림 / (적용 + 되돌림)

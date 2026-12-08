@@ -2,13 +2,17 @@
 
 무게는 30일 반감기(`0.5 ** (경과일 / 30)`) — 생활 패턴이 바뀌면 따라간다.
 
-| 이벤트 | 받아들임(A) 에 더하는 것 |
+받아들임(A)은 추천마다 **마지막 반응 하나**로 센다(적용 → 되돌림 → 다시 적용이면 적용 한 번).
+
+| 마지막 반응 | 받아들임(A) 에 더하는 것 |
 |---|---|
 | 적용 | pos +1 |
 | 적용하고 그날 끝냄 | pos +1 더(합 +2) |
-| 되돌림 | pos −1, neg +1 |
+| 되돌림 | 적용은 없던 일(버튼 무게·끝냄 보너스 포함) + **적용한 상황 팔**에 neg +0.5 |
 | 넘김 | neg +0.5 (이유: 필요 없음 1, 지금 아님·시간이 안 맞음 0.25) |
 | 보였는데 그날 아무 반응 없음 | neg +0.1 — 추천마다 한 번, 마지막이 숨김이면 빼고 |
+
+되돌림을 이유 없는 넘김만큼만 세는 것은 잘못 누르고 바로 되돌린 것일 수도 있어서다.
 
 시간대(B)는 끝낸 시각(무게 1)과 시작 시각을 정하거나 옮긴 것(무게 2 — 빈 칸 추천을 적용한
 것도 할 일 수정이라 여기로 들어온다).
@@ -17,6 +21,7 @@
 되돌린 적용의 기록은 되돌릴 때 지워진다.
 """
 
+from dataclasses import dataclass
 from datetime import date, datetime
 
 from app.ai.domain.models.learning import (
@@ -29,10 +34,12 @@ from app.ai.domain.models.learning import (
 
 _DISMISS_WEIGHT = {"not_needed": 1.0, "not_now": 0.25, "wrong_time": 0.25}
 _DEFAULT_DISMISS_WEIGHT = 0.5
+_UNDO_WEIGHT = 0.5
 _IGNORED_WEIGHT = 0.1
 _RETIMED_HOUR_WEIGHT = 2.0
 _DEFER_WINDOW_DAYS = 30
 _MAX_MINUTES_SAMPLES = 50
+_REACTIONS = ("sugg_applied", "sugg_dismissed", "sugg_undone")
 
 
 def weight(at: datetime, now: datetime) -> float:
@@ -52,19 +59,41 @@ def _tags(tag: str | None) -> list[str]:
     return ["*", tag] if tag else ["*"]
 
 
+@dataclass(frozen=True)
+class _Reaction:
+    """추천 하나의 마지막 반응. 되돌림이면 `undid` = 되돌린 적용(그 상황 팔에 벌점)."""
+
+    last: BehaviorEvent
+    undid: BehaviorEvent | None = None
+
+
+def _net_reactions(events: list[BehaviorEvent]) -> dict[str, _Reaction]:
+    """추천 id → 마지막 반응. `events` 는 오래된 순."""
+    out: dict[str, _Reaction] = {}
+    for e in events:
+        if e.type not in _REACTIONS:
+            continue
+        sid = str(e.data.get("suggestion_id"))
+        if e.type == "sugg_undone":
+            prev = out.get(sid)
+            applied = prev.last if prev and prev.last.type == "sugg_applied" else None
+            out[sid] = _Reaction(e, applied)
+        else:
+            out[sid] = _Reaction(e)
+    return out
+
+
 def build_model(events: list[BehaviorEvent], now: datetime, today: date) -> BehaviorModel:
     """`today` 는 사용자 tz 오늘 — 그 전날까지 보였는데 반응 없는 추천을 '무시'로 센다."""
     m = BehaviorModel()
-    reacted: set[str] = set()
-    done_at = _done_times(events)
+    ordered = sorted(events, key=lambda x: x.created_at)
+    done_at = _done_times(ordered)
+    net = _net_reactions(ordered)
     # 추천마다 마지막 보임·숨김 — 마지막이 숨김이면 사용자가 볼 수 없었으니 '무시'로 세지 않는다.
     last_seen: dict[str, BehaviorEvent] = {}
-    for e in sorted(events, key=lambda x: x.created_at):
-        sid = str(e.data.get("suggestion_id"))
-        if e.type in ("sugg_applied", "sugg_dismissed"):
-            reacted.add(sid)
-        elif e.type in ("sugg_shown", "sugg_hidden"):
-            last_seen[sid] = e
+    for e in ordered:
+        if e.type in ("sugg_shown", "sugg_hidden"):
+            last_seen[str(e.data.get("suggestion_id"))] = e
 
     def arms(e: BehaviorEvent) -> list[Arm]:
         keys = arm_keys(str(e.data.get("kind")), e.data.get("ctx"))
@@ -84,11 +113,11 @@ def build_model(events: list[BehaviorEvent], now: datetime, today: date) -> Beha
             samples.append(minutes)
             del samples[:-_MAX_MINUTES_SAMPLES]
 
-    for e in events:
+    for r in net.values():
+        e, d = r.last, r.last.data
         w = weight(e.created_at, now)
-        d = e.data
+        m.reactions += 1
         if e.type == "sugg_applied":
-            m.reactions += 1
             bonus = w if _done_after(e, done_at) else 0.0
             for arm in arms(e):
                 arm.pos += w + bonus
@@ -97,16 +126,17 @@ def build_model(events: list[BehaviorEvent], now: datetime, today: date) -> Beha
                 prefs = m.actions.setdefault(str(d.get("kind")), {})
                 prefs[str(code)] = prefs.get(str(code), 0.0) + w
         elif e.type == "sugg_dismissed":
-            m.reactions += 1
             penalty = _DISMISS_WEIGHT.get(str(d.get("reason")), _DEFAULT_DISMISS_WEIGHT) * w
             for arm in arms(e):
                 arm.neg += penalty
-        elif e.type == "sugg_undone":
-            m.reactions += 1
-            for arm in arms(e):
-                arm.pos = max(arm.pos - w, 0.0)
-                arm.neg += w
-        elif e.type == "todo_done":
+        else:  # 되돌림 — 적용은 세지 않고, 적용한 상황 팔에(적용 기록이 없으면 되돌린 상황)
+            for arm in arms(r.undid or e):
+                arm.neg += _UNDO_WEIGHT * w
+
+    for e in ordered:
+        w = weight(e.created_at, now)
+        d = e.data
+        if e.type == "todo_done":
             add_hour(d.get("tag"), d.get("hour"), w)
             add_minutes(d.get("tag"), d.get("minutes"))
         elif e.type == "todo_retimed":
@@ -118,7 +148,7 @@ def build_model(events: list[BehaviorEvent], now: datetime, today: date) -> Beha
                 m.deferrals[e.todo_id] = m.deferrals.get(e.todo_id, 0) + 1
     for sid, e in last_seen.items():
         day = e.data.get("day")
-        if e.type == "sugg_shown" and sid not in reacted and day and str(day) < today.isoformat():
+        if e.type == "sugg_shown" and sid not in net and day and str(day) < today.isoformat():
             for arm in arms(e):
                 arm.neg += _IGNORED_WEIGHT * weight(e.created_at, now)
     return m
@@ -143,24 +173,24 @@ def _done_after(applied: BehaviorEvent, done_at: dict[tuple[str, str], list[date
 def learning_metrics(
     events: list[BehaviorEvent], enabled: bool, ready: bool
 ) -> LearningMetrics:
-    """주어진 기간(호출부가 30일로 자름)의 반응 수. 적용 후 그날 끝냄은 할 일·날짜로 맞춘다."""
-    done_at = _done_times(events)
-    count = {t: 0 for t in ("sugg_applied", "sugg_dismissed", "sugg_undone")}
-    shown: set[str] = set()  # 숨겼다 다시 보이면 sugg_shown 이 또 남는다 — 추천 수로 센다
-    done_after = 0
-    for e in events:
-        if e.type == "sugg_shown":
-            shown.add(str(e.data.get("suggestion_id")))
-        elif e.type in count:
-            count[e.type] += 1
-        if e.type == "sugg_applied" and _done_after(e, done_at):
-            done_after += 1
+    """주어진 기간(호출부가 30일로 자름)의 반응 수 — 추천마다 마지막 반응 하나로 센다.
+
+    적용 → 되돌림이면 '되돌림' 하나, 다시 적용하면 '적용' 하나. 반응한 추천은 보인 것으로 센다
+    (보임 기록이 기간 밖이어도 적용률이 1 을 넘지 않게). 적용 후 그날 끝냄은 할 일·날짜로 맞춘다.
+    """
+    ordered = sorted(events, key=lambda x: x.created_at)
+    done_at = _done_times(ordered)
+    net = _net_reactions(ordered)
+    # 숨겼다 다시 보이면 sugg_shown 이 또 남는다 — 추천 수로 센다
+    shown = {str(e.data.get("suggestion_id")) for e in ordered if e.type == "sugg_shown"}
+    last = [r.last for r in net.values()]
+    applied = [e for e in last if e.type == "sugg_applied"]
     return LearningMetrics(
         enabled=enabled,
         ready=ready,
-        shown=len(shown),
-        applied=count["sugg_applied"],
-        dismissed=count["sugg_dismissed"],
-        undone=count["sugg_undone"],
-        done_after_apply=done_after,
+        shown=len(shown | set(net)),
+        applied=len(applied),
+        dismissed=sum(e.type == "sugg_dismissed" for e in last),
+        undone=sum(e.type == "sugg_undone" for e in last),
+        done_after_apply=sum(_done_after(e, done_at) for e in applied),
     )
