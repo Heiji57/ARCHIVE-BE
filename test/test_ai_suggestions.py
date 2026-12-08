@@ -197,17 +197,23 @@ async def test_suggest_apply_undo_dismiss(factory):
 async def test_usage_quota(factory):
     async with factory.begin() as s:
         usage = AiUsageService(AiUsageRepository(s), UserRepository(s), day_limit=2, month_limit=3)
+        # 요청 수는 reserve 가 세고, record 는 토큰만 더한다
+        await usage.reserve(_USER, now=_NOW)
+        await usage.reserve(_USER, now=_NOW)
         await usage.record(_USER, 10, 20, now=_NOW)
-        await usage.record(_USER, 5, 5, now=_NOW)
         report = await usage.report(_USER, now=_NOW)
         assert (report.day_used, report.month_used) == (2, 2)
         with pytest.raises(AiUsageLimitExceededException) as ei:
             await usage.check(_USER, now=_NOW)
         assert ei.value.details == [{"scope": "day", "used": 2, "limit": 2}]
-        # 다음 날은 하루 상한이 풀리지만 한 달 상한(3)이 남는다
-        await usage.record(_USER, 1, 1, now=_NOW + timedelta(days=1))
         with pytest.raises(AiUsageLimitExceededException) as ei:
-            await usage.check(_USER, now=_NOW + timedelta(days=2))
+            await usage.reserve(_USER, now=_NOW)
+        assert ei.value.details == [{"scope": "day", "used": 2, "limit": 2}]
+        assert (await usage.report(_USER, now=_NOW)).day_used == 2  # 거절은 세지 않는다
+        # 다음 날은 하루 상한이 풀리지만 한 달 상한(3)이 남는다
+        await usage.reserve(_USER, now=_NOW + timedelta(days=1))
+        with pytest.raises(AiUsageLimitExceededException) as ei:
+            await usage.reserve(_USER, now=_NOW + timedelta(days=2))
         assert ei.value.details[0]["scope"] == "month"
 
 
