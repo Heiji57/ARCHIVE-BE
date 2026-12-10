@@ -5,19 +5,18 @@ claim_single_pending_push 를 실행하면 행은 요청 txn 에 잠겨 있고 �
 'pending' 이 아니어서 0행 → 즉시 push 가 no-op 이 되고 배치 주기(수 분)까지 밀렸다.
 (FOR UPDATE 로만 바꿔도 상태 필터에서 먼저 탈락해 대기하지 않는다 — 실측.)
 
-실제 Postgres(dev docker-compose 스택, localhost:5437)에 대해 두 세션으로 재현하는
+실제 Postgres(`TEST_DATABASE_URL` — 없으면 건너뛴다, test/_testdb.py)에 대해 두 세션으로 재현하는
 통합 테스트 — fake 로는 행 잠금/스냅샷 동작을 재현할 수 없다.
 
 실행:
     .venv/bin/python -m pytest test/test_claim_single_push_waits_for_request_commit.py -v
 """
 import asyncio
-import os
 from datetime import datetime, timezone
 
+from _testdb import require_test_db_url
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from test_cancelled_exception_list_exclusion import _TEST_DB_URL as _DEFAULT_DB_URL
 
 from app.shared.domain.utils.id import generate_id
 from app.todo.domain.models.todo import Todo
@@ -25,13 +24,12 @@ from app.todo.domain.models.value_objects import TaskStatus
 from app.todo.infrastructure.persistence.repositories.todo_repo import TodoRepository
 from app.user.infrastructure.persistence.models.user_model import UserModel  # noqa: F401
 
-_TEST_DB_URL = os.environ.get("TEST_DATABASE_URL", _DEFAULT_DB_URL)
 _USER = "test_user_claim_single_push"
 
 
 class _Db:
     def __init__(self) -> None:
-        self.engine = create_async_engine(_TEST_DB_URL)
+        self.engine = create_async_engine(require_test_db_url())
         self.factory = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def setup(self) -> str:
@@ -40,8 +38,8 @@ class _Db:
             await s.execute(text("DELETE FROM users WHERE id = :id"), {"id": _USER})
             await s.execute(
                 text(
-                    "INSERT INTO users (id, email, created_at, country, timezone, account_type)"
-                    " VALUES (:id, :email, now(), 'US', 'UTC', 'user')"
+                    "INSERT INTO users (id, email, created_at, country, timezone)"
+                    " VALUES (:id, :email, now(), 'US', 'UTC')"
                 ),
                 {"id": _USER, "email": "test-claim-single-push+ci@example.invalid"},
             )

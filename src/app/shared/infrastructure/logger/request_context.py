@@ -15,6 +15,8 @@ import uuid
 import structlog
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.shared.infrastructure.database.transaction import record_response_status
+
 _log = structlog.get_logger(__name__)
 
 REQUEST_ID_HEADER = "x-request-id"
@@ -63,6 +65,8 @@ class RequestContextMiddleware:
             nonlocal response_started
             if message["type"] == "http.response.start":
                 response_started = True
+                # 요청 DB 세션이 이 상태 코드로 커밋/롤백을 정한다(database/transaction.py).
+                record_response_status(scope, message["status"])
                 headers = list(message.get("headers", []))
                 headers.append((REQUEST_ID_HEADER.encode(), request_id.encode()))
                 message = {**message, "headers": headers}
