@@ -990,6 +990,27 @@ from app.shared.domain.models.base import UserId      # ✅
 from app.notification.domain.repositories.repository import INotificationRepository  # ✅
 ```
 
+### 다른 도메인의 기능(Use Case)이 필요할 때 — 포트 + 어댑터
+
+다른 도메인의 **쓰기 규칙까지 그대로** 따라야 하는 경우(예: AI 가 할 일을 바꿀 때 반복 회차 실체화·Google
+push·임베딩이 일반 수정과 같아야 함)에는 테이블에 직접 쓰거나 Repository 로 우회하지 않고, 아래 방식으로만
+다른 도메인의 Use Case 를 쓴다. 특정 모듈의 예외가 아니라 모든 모듈에 적용되는 일반 규칙이다.
+
+1. **포트**: 쓰는 쪽 모듈의 `application/ports.py` 에 필요한 동작만 담은 `Protocol` 을 정의한다
+   (예: `ai/application/ports.py` 의 `TodoPort`). 응용 계층은 이 포트에만 의존하고 다른 도메인의 Use Case·
+   엔티티를 import 하지 않는다. 주고받는 값도 자기 모듈의 스냅샷 타입(`TodoSnapshot` 등)으로 바꾼다.
+2. **어댑터**: 쓰는 쪽 모듈의 `infrastructure/adapters/` 가 포트를 구현하며, 여기서만 다른 도메인의
+   Use Case·Repository 를 import 해 감싼다(예: `ai/infrastructure/adapters/todo_adapter.py`).
+3. **배선**: 어댑터는 DI(`providers.py`)로 포트 타입에 바인딩한다.
+4. **역방향 알림**이 필요하면(다른 모듈이 이쪽에 알려야 함) 알리는 쪽 모듈에 포트를 두고 받는 쪽이
+   어댑터로 구현한다(예: `todo/application/ports.py` 의 `TodoChangeObserver` ← AI 의 `todo_observer.py`).
+   두 모듈이 서로의 응용 계층을 import 하지 않게 방향을 지킨다.
+
+| 레이어 | 다른 도메인 Use Case |
+|---|---|
+| Application | ❌ 직접 금지 — 자기 모듈 포트(Protocol)로만 |
+| Infrastructure (`adapters/`) | ✅ 포트를 구현하는 어댑터 안에서만 허용 |
+
 ### shared/domain/models/base.py에 두는 것들
 
 - `BaseEntity` (공통 필드: `id`, `created_at`, `updated_at`)
