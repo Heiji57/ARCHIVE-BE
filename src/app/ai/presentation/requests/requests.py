@@ -49,6 +49,9 @@ class ApplyProposalRequest(BaseModel):
     """고른 항목만(시안의 넣음/뺌). 생략하면 전부."""
 
     item_keys: list[str] | None = Field(default=None, alias="itemKeys")
+    # 제안의 provenance.tainted 가 true 면(다른 사람이 쓴 데이터를 읽은 뒤 만든 제안) 사용자가 경고를
+    # 본 뒤 true 로 보내야 적용된다.
+    confirm_untrusted: bool = Field(default=False, alias="confirmUntrusted")
 
     model_config = {"populate_by_name": True}
 

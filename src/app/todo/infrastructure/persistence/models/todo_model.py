@@ -40,6 +40,10 @@ class TodoModel(Base):
     )
     # 휴지통 — 채워지면 모든 ORM 조회에서 빠진다(shared/infrastructure/database/soft_delete.py).
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # 바깥에서 들어온 할 일의 출처 — NULL = 앱에서 만듦, 'google' = 내가 만든 Google 일정,
+    # 'google_invite' = 다른 사람이 만든 초대·공유 일정. 만들 때 한 번만 쓴다(merge 관여 안 함).
+    # AI 는 이 값으로 프롬프트 주입 가능성이 있는 데이터를 구분한다(ai/CLAUDE.md).
+    external_origin: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # ── Google Calendar push 상태 (쓰기는 타겟 SQL 전용, merge 관여 안 함) ────────
     calendar_push_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
     google_event_id: Mapped[str | None] = mapped_column(String(1024), nullable=True)

@@ -154,6 +154,7 @@ class RunAiTurnUseCase:
         memories: list[str] | None = None,
         answer_length: str = "normal",
         meter: TokenMeter | None = None,
+        unattended: bool = False,
     ) -> tuple[AgentOutcome, str]:
         """(결과, 저장한 답 메시지 id). `done` 이벤트는 호출자가 **커밋 뒤** 보낸다 — 그래야 FE 가
         done 을 받고 메시지를 다시 읽을 때 답이 보인다. `meter` 에는 모델 호출마다 토큰이 쌓인다 —
@@ -176,6 +177,7 @@ class RunAiTurnUseCase:
             sink=sink,
             memories=memories or [],
             answer_length=answer_length,
+            unattended=unattended,
         )
         if enabled_sources is not None:
             ctx.enabled_sources = enabled_sources
@@ -193,7 +195,8 @@ class RunAiTurnUseCase:
                 content=outcome.text,
                 tool_calls=outcome.tool_log,
                 # 이 차례를 시작한 사용자 메시지 — 차례가 겹쳐도 SSE `after` 가 자기 답을 찾게.
-                context={"replyTo": expect_message_id} if expect_message_id else None,
+                # tainted — 외부 데이터를 읽은 차례. 다음 차례가 물려받아 제안을 좁힌다(주입 방어).
+                context=_answer_context(expect_message_id, outcome) or None,
                 created_at=datetime.now(UTC),
             )
         )
@@ -201,3 +204,13 @@ class RunAiTurnUseCase:
         await self._usage.record(user_id, outcome.input_tokens, outcome.output_tokens)
         await self._repo.save(replace(conversation, updated_at=message.created_at))
         return outcome, message.id
+
+
+def _answer_context(reply_to: str | None, outcome: AgentOutcome) -> dict[str, Any]:
+    context: dict[str, Any] = {}
+    if reply_to:
+        context["replyTo"] = reply_to
+    if outcome.tainted:
+        context["tainted"] = True
+        context["sources"] = list(outcome.external_sources)
+    return context

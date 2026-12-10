@@ -123,6 +123,7 @@ class DeleteTodoUseCase:
             original_date_key=slot_date,
             original_start_time=inst_start,
             master_google_event_id=master.google_event_id,
+            external_origin=master.external_origin,
         )
         await self._todo_repo.upsert_exception(cancel_exc)
 

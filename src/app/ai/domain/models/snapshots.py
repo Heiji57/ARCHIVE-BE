@@ -16,6 +16,9 @@ class TodoSnapshot:
     due_date_key: str | None = None
     tags: tuple[str, ...] = ()
     recurring: bool = False  # 반복 회차(가상 회차·예외 row) — 휴지통으로 보낼 수 없다
+    # 누가 쓴 제목인지 — user(앱) | google(내 Google 일정) | google_invite(다른 사람의 초대 일정).
+    # AI 는 google_invite 를 지시문 주입 가능성이 있는 외부 데이터로 본다(domain/services/untrusted.py).
+    origin: str = "user"
 
     @property
     def tag(self) -> str | None:

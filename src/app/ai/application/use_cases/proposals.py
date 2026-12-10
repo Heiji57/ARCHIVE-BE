@@ -12,9 +12,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.ai.application.ports import RetroPort, TodoPort
+from app.ai.application.services.agent import proposal_provenance
 from app.ai.application.services.learning import LearningService
 from app.ai.domain.exceptions.exceptions import (
     AiProposalAlreadyAppliedException,
+    AiProposalConfirmRequiredException,
     AiProposalItemsInvalidException,
     AiProposalNotFoundException,
     AiProposalStaleException,
@@ -78,12 +80,25 @@ class ProposalsUseCase:
     async def list_by_conversation(self, conversation_id: str) -> list[Proposal]:
         return await self._repo.list_by_conversation(conversation_id)
 
-    async def apply(self, user_id: str, proposal_id: str, item_keys: list[str] | None) -> Proposal:
+    async def apply(
+        self,
+        user_id: str,
+        proposal_id: str,
+        item_keys: list[str] | None,
+        confirm_untrusted: bool = False,
+    ) -> Proposal:
         proposal = await self._get(user_id, proposal_id)
         if proposal.status == "applied":
             raise AiProposalAlreadyAppliedException()
         if proposal.status != "pending":
             raise AiProposalStateInvalidException(f"Proposal is {proposal.status}.")
+        provenance = proposal_provenance(proposal)
+        if provenance["tainted"] and not confirm_untrusted:
+            # 프롬프트 주입으로 만든 제안일 수 있다 — 화면이 경고를 보여 주고 사용자가 다시 확인해야.
+            raise AiProposalConfirmRequiredException(
+                "This proposal was made after reading data written by others.",
+                details=[{"sources": provenance["sources"], "flagged": provenance["flagged"]}],
+            )
         items = proposal.items
         if item_keys is not None:
             unknown = set(item_keys) - {i["key"] for i in items}
@@ -103,6 +118,8 @@ class ProposalsUseCase:
                 raise AiProposalStaleException("Todos changed since the proposal.", details=stale)
 
         applied: dict[str, Any] = {}
+        # 오염된 제안으로 만든 할 일은 출처를 남긴다 — 다음 차례에 '사용자가 쓴 데이터' 로 세탁되지 않게.
+        origin = "ai_tainted" if provenance["tainted"] else None
         for item in items:
             after = item["after"]
             if proposal.kind == "add":
@@ -113,6 +130,7 @@ class ProposalsUseCase:
                     _dt(after.get("start_time")),
                     _dt(after.get("end_time")),
                     after.get("timezone"),
+                    origin=origin,
                 )
                 applied[item["key"]] = {"todo_id": todo_id, "created": True, "after": after}
             elif proposal.kind == "move":

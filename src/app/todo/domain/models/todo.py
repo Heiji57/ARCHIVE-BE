@@ -52,6 +52,9 @@ class Todo(BaseEntity):
     calendar_id: str | None = None
     # 휴지통에 들어간 시각(읽기 전용 — 쓰기는 repo 의 soft_delete/restore).
     deleted_at: datetime | None = None
+    # 바깥에서 들어온 할 일의 출처(읽기 전용 — Google 에서 가져올 때 한 번 쓴다).
+    # None = 앱에서 만듦 | "google" = 내가 만든 Google 일정 | "google_invite" = 다른 사람의 초대 일정.
+    external_origin: str | None = None
     # ── Google Calendar push 상태 (읽기 전용 뷰) ────────────────────────────────
     # 이 필드들은 응답 노출 / claim 결과 매핑을 위해 엔티티가 실어 나르지만,
     # 쓰기는 repo 의 타겟 SQL(mark_for_push / claim / heartbeat / finalize / bulk_clear)

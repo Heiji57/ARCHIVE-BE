@@ -3,6 +3,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from app.ai.application.services.agent import proposal_provenance
 from app.ai.domain.models.ai_settings import AiMemory, AiSchedule, AiSettings
 from app.ai.domain.models.conversation import ChatMessage, Conversation, Proposal
 from app.ai.domain.models.learning import LearningMetrics
@@ -157,6 +158,9 @@ class ProposalResponse(BaseModel):
     status: str
     applied: dict[str, Any] | None = None
     conversation_id: str | None = Field(default=None, serialization_alias="conversationId")
+    # {tainted, sources, flagged, unattended} — 다른 사람이 쓴 데이터를 읽은 뒤 만든 제안이면
+    # tainted=true. 화면은 경고를 띄우고 항목을 하나씩 확인하게 한다.
+    provenance: dict[str, Any]
 
     model_config = {"populate_by_name": True}
 
@@ -170,6 +174,7 @@ class ProposalResponse(BaseModel):
             status=p.status,
             applied=p.applied,
             conversation_id=p.conversation_id,
+            provenance=proposal_provenance(p),
         )
 
 

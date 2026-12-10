@@ -29,7 +29,7 @@ _TODO_RETURNING = (
     "todos.push_started_at, todos.sync_attempt_id, todos.push_retry_count, "
     "todos.recurrence_rule, todos.series_id, todos.original_date_key, "
     "todos.original_start_time, todos.master_google_event_id, todos.tags, "
-    "todos.due_date_key, todos.calendar_id"
+    "todos.due_date_key, todos.calendar_id, todos.external_origin"
 )
 
 # base event 를 date_key 조회에서 제외하는 필터
@@ -95,7 +95,22 @@ class TodoRepository(ITodoRepository):
         model = self._to_model(todo)
         merged = await self._session.merge(model)
         await self._session.flush()
+        if todo.external_origin is not None and merged.external_origin is None:
+            # 출처는 merge 가 관리하지 않는다(_to_model 제외 — 지우지 않게). 새로 만든 행이 base 의
+            # 출처를 물려받을 때(반복 "following" 분리 등)만 비어 있는 값을 채운다.
+            await self.set_external_origin(todo.id, todo.user_id, todo.external_origin)
+            await self._session.refresh(merged, ["external_origin"])
         return self._to_entity(merged)
+
+    async def set_external_origin(self, todo_id: str, user_id: str, origin: str) -> None:
+        """출처가 비어 있을 때만 채운다 — 이미 있는 출처를 바꾸거나 지우지 않는다."""
+        await self._session.execute(
+            text(
+                "UPDATE todos SET external_origin=:origin"
+                " WHERE id=:id AND user_id=:user_id AND external_origin IS NULL"
+            ),
+            {"id": todo_id, "user_id": user_id, "origin": origin},
+        )
 
     async def find_by_id(self, id: str, user_id: str) -> Todo | None:
         result = await self._session.execute(
@@ -391,11 +406,12 @@ class TodoRepository(ITodoRepository):
                 "INSERT INTO todos ("
                 "  id, user_id, title, status, date_key, description,"
                 "  start_time, end_time, timezone, created_at, updated_at, completed_at,"
-                "  calendar_push_status, google_event_id, push_intent, push_retry_count, tags"
+                "  calendar_push_status, google_event_id, push_intent, push_retry_count, tags,"
+                "  external_origin"
                 ") VALUES ("
                 "  :id, :user_id, :title, :status, :date_key, :description,"
                 "  :start_time, :end_time, :timezone, :created_at, :updated_at, :completed_at,"
-                "  'synced', :google_event_id, NULL, 0, :tags"
+                "  'synced', :google_event_id, NULL, 0, :tags, :external_origin"
                 ") ON CONFLICT (user_id, google_event_id) WHERE google_event_id IS NOT NULL"
                 "  DO NOTHING"
                 f" RETURNING {_TODO_RETURNING}"
@@ -415,6 +431,7 @@ class TodoRepository(ITodoRepository):
                 "completed_at": todo.completed_at,
                 "google_event_id": todo.google_event_id,
                 "tags": todo.tags,
+                "external_origin": todo.external_origin,
             },
         )
         row = result.first()
@@ -688,13 +705,14 @@ class TodoRepository(ITodoRepository):
                 "  id, user_id, title, status, date_key, description,"
                 "  start_time, end_time, timezone, created_at, updated_at, completed_at,"
                 "  recurrence_rule, series_id, original_date_key,"
-                "  original_start_time, master_google_event_id, tags, due_date_key, calendar_id"
+                "  original_start_time, master_google_event_id, tags, due_date_key, calendar_id,"
+                "  external_origin"
                 ") VALUES ("
                 "  :id, :user_id, :title, :status, :date_key, :description,"
                 "  :start_time, :end_time, :timezone, :created_at, :updated_at, :completed_at,"
                 "  CAST(:recurrence_rule AS jsonb), :series_id, :original_date_key,"
                 "  :original_start_time, :master_google_event_id, :tags, :due_date_key,"
-                "  :calendar_id"
+                "  :calendar_id, :external_origin"
                 ") ON CONFLICT (series_id, original_date_key) WHERE series_id IS NOT NULL"
                 " DO UPDATE SET"
                 "  title=EXCLUDED.title, status=EXCLUDED.status, date_key=EXCLUDED.date_key,"
@@ -703,7 +721,8 @@ class TodoRepository(ITodoRepository):
                 "  updated_at=now(), completed_at=EXCLUDED.completed_at,"
                 "  master_google_event_id=EXCLUDED.master_google_event_id,"
                 "  tags=EXCLUDED.tags, due_date_key=EXCLUDED.due_date_key,"
-                "  calendar_id=EXCLUDED.calendar_id"
+                "  calendar_id=EXCLUDED.calendar_id,"
+                "  external_origin=COALESCE(todos.external_origin, EXCLUDED.external_origin)"
                 f" RETURNING {_TODO_RETURNING}"
             ),
             {
@@ -727,6 +746,7 @@ class TodoRepository(ITodoRepository):
                 "tags": todo.tags,
                 "due_date_key": todo.due_date_key,
                 "calendar_id": todo.calendar_id,
+                "external_origin": todo.external_origin,
             },
         )
         row = result.first()
@@ -809,6 +829,7 @@ class TodoRepository(ITodoRepository):
             due_date_key=model.due_date_key,
             calendar_id=model.calendar_id,
             deleted_at=model.deleted_at,
+            external_origin=model.external_origin,
         )
 
     def _row_to_entity(self, row: Row) -> Todo:
@@ -842,6 +863,7 @@ class TodoRepository(ITodoRepository):
             tags=list(m["tags"]) if m["tags"] is not None else [],
             due_date_key=m.get("due_date_key"),
             calendar_id=m.get("calendar_id"),
+            external_origin=m.get("external_origin"),
         )
 
     def _mapping_to_entity(self, m: dict) -> Todo:
@@ -877,6 +899,7 @@ class TodoRepository(ITodoRepository):
             tags=list(m.get("tags") or []),
             due_date_key=m.get("due_date_key"),
             calendar_id=m.get("calendar_id"),
+            external_origin=m.get("external_origin"),
         )
 
     # ── Stats ──────────────────────────────────────────────────────────────────
