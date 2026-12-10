@@ -29,7 +29,7 @@ _TODO_RETURNING = (
     "todos.push_started_at, todos.sync_attempt_id, todos.push_retry_count, "
     "todos.recurrence_rule, todos.series_id, todos.original_date_key, "
     "todos.original_start_time, todos.master_google_event_id, todos.tags, "
-    "todos.due_date_key, todos.calendar_id"
+    "todos.due_date_key, todos.calendar_id, todos.external_origin"
 )
 
 # base event 를 date_key 조회에서 제외하는 필터
@@ -391,11 +391,12 @@ class TodoRepository(ITodoRepository):
                 "INSERT INTO todos ("
                 "  id, user_id, title, status, date_key, description,"
                 "  start_time, end_time, timezone, created_at, updated_at, completed_at,"
-                "  calendar_push_status, google_event_id, push_intent, push_retry_count, tags"
+                "  calendar_push_status, google_event_id, push_intent, push_retry_count, tags,"
+                "  external_origin"
                 ") VALUES ("
                 "  :id, :user_id, :title, :status, :date_key, :description,"
                 "  :start_time, :end_time, :timezone, :created_at, :updated_at, :completed_at,"
-                "  'synced', :google_event_id, NULL, 0, :tags"
+                "  'synced', :google_event_id, NULL, 0, :tags, :external_origin"
                 ") ON CONFLICT (user_id, google_event_id) WHERE google_event_id IS NOT NULL"
                 "  DO NOTHING"
                 f" RETURNING {_TODO_RETURNING}"
@@ -415,6 +416,7 @@ class TodoRepository(ITodoRepository):
                 "completed_at": todo.completed_at,
                 "google_event_id": todo.google_event_id,
                 "tags": todo.tags,
+                "external_origin": todo.external_origin,
             },
         )
         row = result.first()
@@ -809,6 +811,7 @@ class TodoRepository(ITodoRepository):
             due_date_key=model.due_date_key,
             calendar_id=model.calendar_id,
             deleted_at=model.deleted_at,
+            external_origin=model.external_origin,
         )
 
     def _row_to_entity(self, row: Row) -> Todo:
@@ -842,6 +845,7 @@ class TodoRepository(ITodoRepository):
             tags=list(m["tags"]) if m["tags"] is not None else [],
             due_date_key=m.get("due_date_key"),
             calendar_id=m.get("calendar_id"),
+            external_origin=m.get("external_origin"),
         )
 
     def _mapping_to_entity(self, m: dict) -> Todo:

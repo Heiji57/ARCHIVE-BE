@@ -108,6 +108,9 @@ class RawCalendarEvent:
     # ARCHIVE 가 push 한 이벤트면 extendedProperties.private.archiveTodoId 값(원본 todo id).
     # None 이면 사용자가 Google 에서 직접 만든 이벤트 → pull-sync 에서 그대로 mirror.
     archive_todo_id: str | None = None
+    # 주최자가 이 캘린더의 주인인지(organizer.self). False/None 이면 다른 사람이 만든 초대·공유
+    # 일정 — 제목·설명을 다른 사람이 쓸 수 있어 AI 가 신뢰하지 않는다.
+    organizer_self: bool | None = None
 
 
 # 사용자 소유 tag key — ARCHIVE push 이벤트 식별 및 순환 동기화 차단에 사용.
@@ -207,6 +210,7 @@ def _parse_event(item: dict, calendar_id: str) -> RawCalendarEvent | None:
         status=status,
         html_link=item.get("htmlLink"),
         archive_todo_id=archive_todo_id,
+        organizer_self=(item.get("organizer") or {}).get("self") is True,
     )
 
 

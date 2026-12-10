@@ -187,6 +187,8 @@ class SyncCalendarEventsUseCase:
                         created_at=now,
                         updated_at=now,
                         google_event_id=raw.google_event_id,
+                        # 다른 사람이 만든 초대 일정은 AI 가 지시문 주입 가능성이 있는 데이터로 본다.
+                        external_origin="google" if raw.organizer_self else "google_invite",
                     )
                     await self._todo_repo.create_from_calendar_event(todo)
 

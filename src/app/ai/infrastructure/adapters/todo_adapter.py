@@ -44,6 +44,7 @@ def to_snapshot(t: Todo) -> TodoSnapshot:
         due_date_key=t.due_date_key,
         tags=tuple(t.tags),
         recurring=t.series_id is not None or is_virtual_id(t.id) or t.is_series_base,
+        origin=t.external_origin or "user",
     )
 
 
