@@ -173,6 +173,14 @@ class SyncCalendarEventsUseCase:
                 # Todo 로 승격(google_event_id 로 dedup). 이미 승격돼 있으면 ARCHIVE 가
                 # source of truth 이므로 Google 쪽 변경은 조용히 무시한다.
                 existing_todo = todo_by_event_id.get(raw.google_event_id)
+                if existing_todo is not None and existing_todo.external_origin is None:
+                    # 마이그레이션 050 전에 가져온 할 일 — 같은 일정이 다시 오면 출처만 채운다
+                    # (AI 가 초대 일정을 외부 데이터로 구분하게). 다른 내용은 그대로 둔다.
+                    await self._todo_repo.set_external_origin(
+                        existing_todo.id,
+                        user_id,
+                        "google" if raw.organizer_self else "google_invite",
+                    )
                 if existing_todo is None:
                     todo = Todo(
                         id=generate_id("todo"),

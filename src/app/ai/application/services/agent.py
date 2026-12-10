@@ -25,7 +25,13 @@ from app.ai.domain.models.agent import ModelMessage, ToolCall, ToolResult, ToolS
 from app.ai.domain.models.conversation import ChatMessage, Proposal
 from app.ai.domain.models.snapshots import TodoSnapshot
 from app.ai.domain.repositories.repository import IProposalRepository
-from app.ai.domain.services.untrusted import EXTERNAL_SOURCES, Scan, clean_answer, clean_field
+from app.ai.domain.services.untrusted import (
+    EXTERNAL_SOURCES,
+    Scan,
+    clean_answer,
+    clean_field,
+    clean_output,
+)
 from app.settings.domain.models.user_settings import UserSettings
 from app.shared.domain.utils.id import generate_id
 
@@ -212,6 +218,8 @@ class AgentContext:
     unattended: bool = False
     # 이 차례에 모델에 넣은 데이터의 출처·탐지 결과.
     scan: Scan = field(default_factory=Scan)
+    # 이 차례에 만든 제안 항목 수 — 오염된 차례의 한도는 제안 하나가 아니라 차례 전체에 건다.
+    proposed_items: int = 0
 
     @property
     def today(self) -> date:
@@ -246,6 +254,7 @@ class AgentOutcome:
     external_sources: tuple[str, ...] = ()
     flagged: int = 0
     answer_cleaned: bool = False
+    tainted: bool = False  # 답 메시지에 남겨 다음 차례가 물려받는다(context.tainted)
 
 
 def system_prompt(ctx: AgentContext) -> str:
@@ -295,6 +304,12 @@ async def run_turn(
     """모델이 도구를 부르지 않을 때까지(최대 MAX_STEPS) 돌린다. 진행·제안·답은 sink 로 흘린다."""
     texts = _STEP_TEXT[_lang(ctx.settings.locale)]
     specs = ctx.tool_specs()
+    if any(
+        m.role == "assistant" and (m.context or {}).get("tainted")
+        for m in history[-HISTORY_LIMIT:]
+    ):
+        # 앞선 차례가 외부 데이터를 읽었다 — 그 답이 옮겨 적은 지시를 "그렇게 해줘" 로 따르지 않게.
+        ctx.scan.inherit()
     messages = history_messages(history)
     system = system_prompt(ctx)
     tool_log: list[dict[str, Any]] = []
@@ -334,12 +349,14 @@ async def run_turn(
         cleaned = False
     if not final:
         final = texts["proposed"] if proposal_ids else texts["fallback"]
-    if ctx.scan.suspicious or cleaned:
-        _log.warning(
+    if ctx.scan.suspicious or ctx.scan.noticed or (cleaned and ctx.restricted):
+        log = _log.warning if ctx.scan.suspicious or (cleaned and ctx.restricted) else _log.info
+        log(
             "ai.injection_suspected",
             user_id=ctx.user_id,
             conversation_id=ctx.conversation_id,
             flagged=ctx.scan.suspicious,
+            noticed=ctx.scan.noticed,
             external_sources=sorted(ctx.scan.external),
             answer_cleaned=cleaned,
             proposals=len(proposal_ids),
@@ -355,6 +372,7 @@ async def run_turn(
         external_sources=tuple(sorted(ctx.scan.external)),
         flagged=ctx.scan.suspicious,
         answer_cleaned=cleaned,
+        tainted=ctx.restricted,
     )
 
 
@@ -377,6 +395,9 @@ async def _execute(ctx: AgentContext, call: ToolCall, proposal_ids: list[str]) -
         return {"error": f"unknown tool {call.name}"}
     if source is not None and source not in ctx.enabled_sources:
         return {"error": f"tool {call.name} is disabled by the user (AI_TOOL_DISABLED)"}
+    if call.name not in {s.name for s in ctx.tool_specs()}:
+        # 넘기지 않은 도구(예약 실행의 list_commits 등)를 모델이 불러도 실행하지 않는다.
+        return {"error": f"tool {call.name} is not available in this turn"}
     try:
         handler = _HANDLERS[call.name]
         return await handler(ctx, call.args, proposal_ids)
@@ -539,9 +560,9 @@ def _items(ctx: AgentContext, args: dict[str, Any]) -> list[dict[str, Any]]:
         raise _ToolError("'items' must be a list of objects")
     if len(raw) > MAX_PROPOSAL_ITEMS:
         raise _ToolError(f"at most {MAX_PROPOSAL_ITEMS} items per proposal")
-    if ctx.restricted and len(raw) > TAINTED_MAX_ITEMS:
+    if ctx.restricted and ctx.proposed_items + len(raw) > TAINTED_MAX_ITEMS:
         raise _ToolError(
-            f"at most {TAINTED_MAX_ITEMS} items per proposal in this conversation turn "
+            f"at most {TAINTED_MAX_ITEMS} proposal items in total in this conversation turn "
             "(it read data written by others or runs unattended) — ask the user to narrow it"
         )
     return raw
@@ -574,13 +595,15 @@ async def _save_proposal(
 ) -> dict[str, Any]:
     if not items:
         raise _ToolError("no valid items")
+    ctx.proposed_items += len(items)
+    summary, _ = clean_output(summary, tainted=ctx.restricted, limit=200)
     proposal = await ctx.proposals.save(
         Proposal(
             id=generate_id("prop"),
             user_id=ctx.user_id,
             conversation_id=ctx.conversation_id,
             kind=kind,  # type: ignore[arg-type]
-            payload={"summary": summary[:200], "items": items, "provenance": _provenance(ctx)},
+            payload={"summary": summary, "items": items, "provenance": _provenance(ctx)},
             created_at=datetime.now(UTC),
         )
     )
@@ -616,7 +639,7 @@ async def _propose_todos(
 ) -> dict[str, Any]:
     items = []
     for n, raw in enumerate(_items(ctx, args), start=1):
-        title = str(raw.get("title") or "").strip()[:200]
+        title, _ = clean_output(str(raw.get("title") or ""), tainted=ctx.restricted, limit=200)
         if not title:
             raise _ToolError("each item needs a title")
         day = _date_arg(raw, "date")
@@ -683,9 +706,16 @@ async def _propose_moves(
 async def _propose_retro_draft(
     ctx: AgentContext, args: dict[str, Any], proposal_ids: list[str]
 ) -> dict[str, Any]:
+    if ctx.restricted:
+        # 회고는 사용자 자신의 글로 남고 이후 차례에 신뢰된 데이터로 읽힌다 — 외부 데이터를 읽은 차례가
+        # 쓴 글을 회고로 세탁하지 않게, 이 차례에서는 초안을 만들지 않는다(답으로만).
+        raise _ToolError(
+            "retrospective drafts are not available in this conversation turn (it read data "
+            "written by others or runs unattended) — answer in text instead"
+        )
     day = _date_arg(args, "date")
     _check_shift(ctx, ctx.today, day)
-    text = str(args.get("text") or "").strip()
+    text, _ = clean_output(str(args.get("text") or ""), tainted=False)
     if not text:
         raise _ToolError("'text' is required")
     item: dict[str, Any] = {
@@ -693,7 +723,7 @@ async def _propose_retro_draft(
         "todoId": None,
         "title": day.isoformat(),
         "before": None,
-        "after": {"date_key": day.isoformat(), "content": text[:20000]},
+        "after": {"date_key": day.isoformat(), "content": text},
         "clash": [],
     }
     return await _save_proposal(

@@ -53,6 +53,7 @@ class TodoPort(Protocol):
         start_time: datetime | None,
         end_time: datetime | None,
         timezone: str | None,
+        origin: str | None = None,
     ) -> str:
         """POST /todos 규칙으로 만든다(기본 캘린더·Google 자동 보내기 설정 포함). 새 id."""
         ...

@@ -159,6 +159,10 @@ class ITodoRepository(ABC):
         ...
 
     @abstractmethod
+    async def set_external_origin(self, todo_id: str, user_id: str, origin: str) -> None:
+        """출처(external_origin)가 비어 있을 때만 채운다 — 있는 값을 바꾸거나 지우지 않는다."""
+        ...
+
     async def clear_calendar_link(self, todo_id: str, user_id: str) -> None:
         """Google 쪽에서 이벤트가 사라졌을 때(cancelled) 단건 연동 흔적만 제거.
         bulk_clear_calendar_push(사용자 전체, 연결 해제 시)와 달리 todo 자체는 유지하고

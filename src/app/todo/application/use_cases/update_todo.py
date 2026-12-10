@@ -128,6 +128,7 @@ class UpdateTodoUseCase:
             tags=master.tags,
             due_date_key=master.due_date_key,
             calendar_id=master.calendar_id,
+            external_origin=master.external_origin,
         )
         self._apply_patch(exc, cmd)
         saved = await self._todo_repo.upsert_exception(exc)
@@ -224,6 +225,7 @@ class UpdateTodoUseCase:
             tags=field_source.tags,
             due_date_key=field_source.due_date_key,
             calendar_id=field_source.calendar_id,
+            external_origin=field_source.external_origin or master.external_origin,
         )
         self._apply_patch(new_base, cmd)
         # source 가 다른 날로 옮겨 둔 예외 row 면 시간이 from_slot 과 어긋난다

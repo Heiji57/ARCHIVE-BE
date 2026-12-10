@@ -118,6 +118,8 @@ class ProposalsUseCase:
                 raise AiProposalStaleException("Todos changed since the proposal.", details=stale)
 
         applied: dict[str, Any] = {}
+        # 오염된 제안으로 만든 할 일은 출처를 남긴다 — 다음 차례에 '사용자가 쓴 데이터' 로 세탁되지 않게.
+        origin = "ai_tainted" if provenance["tainted"] else None
         for item in items:
             after = item["after"]
             if proposal.kind == "add":
@@ -128,6 +130,7 @@ class ProposalsUseCase:
                     _dt(after.get("start_time")),
                     _dt(after.get("end_time")),
                     after.get("timezone"),
+                    origin=origin,
                 )
                 applied[item["key"]] = {"todo_id": todo_id, "created": True, "after": after}
             elif proposal.kind == "move":

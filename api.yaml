@@ -5436,10 +5436,12 @@ components:
           required: [tainted, sources, flagged, unattended]
           description: |
             제안을 만들기 전에 모델이 읽은 데이터(프롬프트 주입 방어). `tainted` 면 FE 는 경고를 띄우고 적용에
-            `confirmUntrusted: true` 가 필요하다. 오염된 차례의 제안은 항목 5개·날짜 이동 30일 안으로 좁혀진다.
+            `confirmUntrusted: true` 가 필요하다. 오염된 차례(대화 기록에 오염된 차례가 있는 경우 포함)의 제안은 차례 전체
+            항목 5개·날짜 이동 30일 안이고 회고 초안은 만들지 않는다. 요약·제목·회고 초안은 서버가 이미지·HTML·숨긴 링크를
+            뺀다 — FE 는 일반 텍스트로만 그린다.
           properties:
             tainted: { type: boolean, description: "외부 출처를 읽었거나, 지시문 같은 데이터를 가렸거나, 예약 실행" }
-            sources: { type: array, items: { type: string, enum: [google_invite, github] }, description: 읽은 외부 출처 }
+            sources: { type: array, items: { type: string, enum: [google_invite, github, ai_tainted, history] }, description: "읽은 외부 출처 — history 는 대화 기록에 오염된 차례가 있음" }
             flagged: { type: integer, description: 지시문처럼 보여 모델에게 가린 데이터 수 }
             unattended: { type: boolean, description: 사람이 보지 않는 예약 실행에서 만든 제안 }
         kind:

@@ -154,6 +154,7 @@ class TodoAdapter:
         start_time: datetime | None,
         end_time: datetime | None,
         timezone: str | None,
+        origin: str | None = None,
     ) -> str:
         """POST /todos 와 같은 후속 작업(Google push 예약, 임베딩)까지."""
         todo = await self._create.execute(
@@ -166,6 +167,9 @@ class TodoAdapter:
                 timezone=timezone if start_time or end_time else None,
             )
         )
+        if origin:
+            # 다른 사람이 쓴 데이터를 읽고 만든 제안으로 생긴 할 일 — 이후 차례에서도 외부 데이터로 본다.
+            await self._repo.set_external_origin(todo.id, user_id, origin)
         if todo.calendar_push_status in ("pending", "pending_delete"):
             enqueue_push(user_id, todo.id)
         if not todo.is_series_base:
