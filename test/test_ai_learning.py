@@ -5,12 +5,12 @@
 """
 
 import asyncio
-import os
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
+from _testdb import require_test_db_url
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from test_ai_suggestions import _svc  # 같은 배선(학습 포함)을 쓴다
@@ -491,15 +491,12 @@ def test_metrics_count_each_suggestion_once_net_of_undo():
 
 # ── DB 흐름 ───────────────────────────────────────────────────────────────────
 
-_TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL", "postgresql+asyncpg://archive:archive@localhost:5432/archive_test"
-)
 _USER = "usr_ai_learning"
 
 
 @pytest.fixture
 async def factory():
-    engine = create_async_engine(_TEST_DB_URL)
+    engine = create_async_engine(require_test_db_url())
     f = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with f.begin() as s:
