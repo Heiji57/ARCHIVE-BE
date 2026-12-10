@@ -499,11 +499,15 @@ def _gevent(**extra) -> dict:
 
 
 def test_google_event_organizer_decides_origin():
-    own = _parse_event(_gevent(organizer={"email": "me@example.com", "self": True}), "primary")
+    me = {"email": "me@example.com", "self": True}
+    own = _parse_event(_gevent(organizer=me, creator=me), "primary")
     invite = _parse_event(_gevent(organizer={"email": "x@example.com"}), "primary")
+    delegated = _parse_event(_gevent(organizer=me, creator={"email": "assistant@example.com"}),
+                             "primary")
     missing = _parse_event(_gevent(), "primary")
     assert own.organizer_self is True
-    assert invite.organizer_self is False and missing.organizer_self is False
+    assert not invite.organizer_self and not delegated.organizer_self
+    assert not missing.organizer_self
 
 
 def test_today_is_user_timezone():
