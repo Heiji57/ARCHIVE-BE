@@ -129,10 +129,33 @@ async def test_avatar_rejects_type_size_and_non_image(tmp_path):
 # ── 최근 로그인 시각(auth_time) ────────────────────────────────────────────
 
 
-def test_access_token_carries_auth_time_through_refresh():
+def test_access_token_carries_auth_time():
     login_at = time.time() - 3600
     ctx = _decode(create_access_token("usr_p", auth_time=login_at), TokenType.ACCESS)
     assert ctx.auth_time == int(login_at)
+
+
+async def test_refresh_keeps_login_time_not_refresh_time():
+    """자동 refresh(15분마다)로 새 access token 을 받아도 auth_time 은 실제 로그인 시각 그대로다.
+
+    그래야 하루 종일 켜 둔 화면에서 계정 삭제를 누르면 '최근 로그인' 확인에 걸린다."""
+    from app.auth.application.use_cases.refresh_token import RefreshTokenUseCase
+
+    login_at = time.time() - 8 * 3600  # 8시간 전에 로그인한 세션
+
+    class _Svc:
+        async def rotate(self, raw, meta):
+            return SimpleNamespace(
+                refresh_token="r2", session_id="sess_1", user_id="usr_p", issued_at=login_at
+            )
+
+    out = await RefreshTokenUseCase(_Svc(), _Users(_user())).execute("sess_1.x", None)  # type: ignore[arg-type]
+    ctx = _decode(out["access_token"], TokenType.ACCESS)
+    assert ctx.auth_time == int(login_at)
+    # 그 토큰으로 계정 삭제 → 다시 로그인하라는 403
+    uc, _ = _delete_uc(_Users(_user()))
+    with pytest.raises(ReauthRequiredException):
+        await uc.execute(ctx, "민수")
 
 
 # ── 계정 삭제 ──────────────────────────────────────────────────────────────
