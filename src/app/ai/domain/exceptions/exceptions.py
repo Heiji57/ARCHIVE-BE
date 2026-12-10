@@ -41,6 +41,13 @@ class AiProposalStaleException(BaseAppException):
     code = "AI_PROPOSAL_STALE"
 
 
+class AiProposalConfirmRequiredException(BaseAppException):
+    """다른 사람이 쓴 데이터(초대 일정·커밋)를 읽은 뒤 만든 제안 — 사용자가 경고를 보고
+    `confirmUntrusted: true` 로 다시 보내야 적용한다(프롬프트 주입으로 만든 제안 방지)."""
+
+    code = "AI_PROPOSAL_CONFIRM_REQUIRED"
+
+
 class AiProposalStateInvalidException(BaseAppException):
     """지금 상태에서 할 수 없는 동작(적용 안 한 제안 되돌리기, 넘긴 제안 적용 등)."""
 

@@ -343,7 +343,12 @@ async def apply_proposal(
     body: ApplyProposalRequest | None = None,
 ) -> ApiResponse[ProposalResponse]:
     """고른 항목만 적용(한 트랜잭션). 본문 생략 = 전부. 응답 `applied` 에 만들어지거나 바뀐 id."""
-    p = await use_case.apply(current_user.id, proposal_id, body.item_keys if body else None)
+    p = await use_case.apply(
+        current_user.id,
+        proposal_id,
+        body.item_keys if body else None,
+        confirm_untrusted=bool(body and body.confirm_untrusted),
+    )
     return ApiResponse.ok(ProposalResponse.from_entity(p))
 
 

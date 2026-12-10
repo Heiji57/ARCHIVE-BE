@@ -107,6 +107,7 @@ async def run_ai_turn_task(
                 sink,
                 expect_message_id=message_id,
                 meter=meter,
+                unattended=notify,  # 예약 실행 — 사람이 보지 않는다(외부 데이터·제안 범위 제한)
                 **options,
             )
         meter.input_tokens = meter.output_tokens = 0  # 커밋으로 기록됨 — 아래 실패가 다시 세지 않게
