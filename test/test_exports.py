@@ -2,11 +2,15 @@
 
 import json
 import zipfile
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 from _testdb import require_test_db_url
+from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -111,6 +115,14 @@ def _ready(job: ExportJob, now: datetime) -> ExportJob:
     )
 
 
+def test_download_date_is_users_local_day():
+    from app.data.application.use_cases.exports import _local_date
+
+    at = datetime(2026, 11, 24, 23, 30, tzinfo=UTC)  # 서울 11-25 08:30
+    assert _local_date(at, "Asia/Seoul").isoformat() == "2026-11-25"
+    assert _local_date(at, "Not/AZone").isoformat() == "2026-11-24"  # 잘못된 tz 는 UTC
+
+
 async def test_get_is_owner_only_and_410_after_seven_days(factory):
     now = datetime.now(UTC)
     async with factory.begin() as s:
@@ -122,7 +134,10 @@ async def test_get_is_owner_only_and_410_after_seven_days(factory):
             await get.execute(_OTHER, job.id, now)
         with pytest.raises(ExportExpiredException):
             await get.execute(_U, job.id, now + timedelta(days=7, seconds=1))
-        assert (await get.execute_by_id(job.id, now)).id == job.id
+        download = await get.execute_by_id(job.id, now)
+        assert download.job.id == job.id
+        # 파일 이름 날짜는 사용자 tz(Asia/Seoul) 기준
+        assert download.created_on == job.created_at.astimezone(ZoneInfo("Asia/Seoul")).date()
         # 지운 계정의 내려받기 링크는 막힌다
         await UserRepository(s).soft_delete(_U)
         with pytest.raises(ExportNotFoundException):
@@ -225,16 +240,63 @@ async def test_empty_scopes_produce_valid_empty_json(factory, tmp_path):
         assert json.loads(zf.read("retro.json")) == [] and json.loads(zf.read("ai.json")) == []
 
 
+async def test_build_task_marks_failed_when_storage_cannot_be_built(monkeypatch):
+    # 저장소를 만들다 실패해도(잘못된 접속 정보) pending 으로 남으면 1시간 동안 새 요청이 409.
+    from app.shared.infrastructure.config.storage import StorageConfig
+    from app.worker.tasks import exports as task_mod
+
+    job = ExportJob(
+        id="exp_bad_storage",
+        user_id=_U,
+        scopes=["retro"],
+        format="json",
+        status="pending",
+        created_at=datetime.now(UTC),
+    )
+    saved: list[ExportJob] = []
+
+    class _Repo:
+        def __init__(self, session):
+            pass
+
+        async def get(self, export_id):
+            return job
+
+        async def save(self, j):
+            saved.append(j)
+
+    class _Factory:
+        @asynccontextmanager
+        async def begin(self):
+            yield None
+
+    bad = StorageConfig.model_construct(
+        backend="s3",
+        endpoint_url="acct.r2.cloudflarestorage.com",  # 스킴 없음 — boto3 ValueError
+        region="auto",
+        access_key_id="k",
+        secret_access_key=SecretStr("s"),
+        avatar_bucket="avatars",
+        avatar_public_url="https://cdn.example.com",
+        export_bucket="exports",
+    )
+    monkeypatch.setattr(task_mod, "get_settings", lambda: SimpleNamespace(storage=bad))
+    monkeypatch.setattr(task_mod, "get_worker_session_factory", lambda: _Factory())
+    monkeypatch.setattr(task_mod, "ExportRepository", _Repo)
+
+    await task_mod.build_export_task.run(job.id)
+    assert [j.status for j in saved] == ["failed"]
+
+
 async def test_worker_does_not_turn_a_stuck_export_ready(factory, monkeypatch, tmp_path):
     """조회가 이미 failed 로 보여 준 멈춘 작업(1시간 넘게 pending)을 워커가 뒤늦게 ready 로 바꾸지
     않는다 — 시작 때 멈췄으면 만들지 않고, 만드는 사이 1시간을 넘기거나 닫혔으면 파일을 지운다."""
-    from types import SimpleNamespace
-
+    from app.data.infrastructure.export.storage import LocalExportStorage
     from app.worker.tasks import exports as task_mod
 
     monkeypatch.setattr(task_mod, "get_worker_session_factory", lambda: factory)
     monkeypatch.setattr(
-        task_mod, "get_settings", lambda: SimpleNamespace(auth=SimpleNamespace(export_dir=tmp_path))
+        task_mod, "make_export_storage", lambda settings: LocalExportStorage(str(tmp_path))
     )
     notified: list[str] = []
 

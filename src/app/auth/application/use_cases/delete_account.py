@@ -14,6 +14,8 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime
 
+import structlog
+
 from app.auth.application.ports import (
     AvatarStorage,
     DeletedAccount,
@@ -30,8 +32,11 @@ from app.google_calendar.domain.repositories.repository import (
     IGoogleCalendarConnectionRepository,
 )
 from app.shared.domain.context.user_context import UserContext
+from app.shared.domain.exceptions.external import StorageUnavailableException
 from app.user.domain.exceptions.exceptions import UserNotFoundException
 from app.user.domain.repositories.repository import IUserRepository
+
+_log = structlog.get_logger(__name__)
 
 REAUTH_WINDOW_SECONDS = 600
 
@@ -87,8 +92,9 @@ class FinishAccountDeletionUseCase:
         self,
         session_service: SessionService,
         marker: DeletedAccountMarker,
-        storage: AvatarStorage,
+        storage: AvatarStorage | None,
     ) -> None:
+        """storage=None: 저장소를 만들지 못했다(워커) — 사진 파일은 고아 정리에 맡긴다."""
         self._sessions = session_service
         self._marker = marker
         self._storage = storage
@@ -96,5 +102,14 @@ class FinishAccountDeletionUseCase:
     async def execute(self, user_id: str, avatar_key: str | None) -> None:
         await self._marker.mark(user_id)
         await self._sessions.revoke_all(user_id)
-        if avatar_key:
+        if not avatar_key:
+            return
+        # 사진 파일 하나 때문에 뒤따르는 외부 토큰 철회가 막히지 않게 — 키는 이미 비웠으니
+        # 아무도 안 가리키는 파일로 남고, 하루 한 번 고아 정리가 지운다.
+        if self._storage is None:
+            _log.warning("account.avatar_remove_skipped", user_id=user_id)
+            return
+        try:
             await self._storage.remove(avatar_key)
+        except StorageUnavailableException:
+            _log.warning("account.avatar_remove_failed", user_id=user_id, exc_info=True)

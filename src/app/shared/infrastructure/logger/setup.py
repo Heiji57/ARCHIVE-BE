@@ -17,8 +17,10 @@ import structlog
 _CONFIGURED = False
 
 # INFO 에서 요청 URL 을 통째로 남긴다 — Calendar syncToken/pageToken 같은 쿼리 파라미터가 로그에
-# 새지 않도록 WARNING 이상만.
-_QUIET_LOGGERS = ("httpx", "httpcore")
+# 새지 않도록 WARNING 이상만. boto3·botocore 는 DEBUG 에서 서명 과정(CanonicalRequest·
+# StringToSign·Signature)을 남겨, 로그만으로 내보내기 서명 URL(5분)을 되살릴 수 있다 — LOG_LEVEL 과
+# 무관하게 WARNING 이상만.
+_QUIET_LOGGERS = ("httpx", "httpcore", "boto3", "botocore", "s3transfer", "urllib3")
 
 # 쿼리스트링에 실리는 bearer 값 — 내보내기 다운로드(`/exports/{id}/download?token=`, 24시간 유효)·
 # 메일 구독 해지 링크. uvicorn access log 는 쿼리까지 남기므로 값만 가린다.

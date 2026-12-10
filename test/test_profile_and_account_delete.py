@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from _testdb import require_test_db_url
 from PIL import Image
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -34,6 +34,7 @@ from app.auth.domain.models.value_objects import OAuthProvider, TokenType
 from app.auth.infrastructure.storage.avatar_storage import LocalAvatarStorage
 from app.auth.presentation.requests.requests import UpdateProfileRequest
 from app.shared.domain.context.user_context import UserContext
+from app.shared.domain.exceptions.external import StorageUnavailableException
 from app.shared.infrastructure.auth.jwt import _decode, create_access_token
 from app.user.domain.models.user import User
 from app.user.domain.models.value_objects import Email
@@ -112,8 +113,8 @@ async def test_avatar_resized_to_256_webp_and_old_files_left_for_sweep(tmp_path)
     assert (tmp_path / first.avatar_key).exists() and users.user.avatar_key == second.avatar_key
     gone = await DeleteAvatarUseCase(users).execute("usr_p")  # type: ignore[arg-type]
     assert gone.avatar_key is None
-    assert set(storage.stale_keys(-1)) == {first.avatar_key, second.avatar_key}
-    assert storage.stale_keys(3600) == []  # 방금 만든 파일은 정리 대상이 아니다
+    assert set(await storage.stale_keys(-1)) == {first.avatar_key, second.avatar_key}
+    assert await storage.stale_keys(3600) == []  # 방금 만든 파일은 정리 대상이 아니다
 
 
 async def test_avatar_rejects_type_size_and_non_image(tmp_path):
@@ -248,6 +249,87 @@ async def test_delete_account_db_step_then_post_commit_lockout():
     )
     assert sessions.revoked == ["usr_p"] and marker.marked == ["usr_p"]
     assert storage.removed == ["old.webp"]
+
+
+async def test_finish_deletion_survives_avatar_storage_failure():
+    # 사진 삭제 실패가 예외로 새면 워커가 외부 토큰 철회를 넘기지 못한다 — 기록만 하고 끝낸다.
+    class _Down(_Storage):
+        async def remove(self, key):
+            raise StorageUnavailableException("r2 timeout")
+
+    sessions, marker = _Sessions(), _Marker()
+    await FinishAccountDeletionUseCase(sessions, marker, _Down()).execute(  # type: ignore[arg-type]
+        "usr_p", "old.webp"
+    )
+    assert sessions.revoked == ["usr_p"] and marker.marked == ["usr_p"]
+
+
+async def test_finish_task_revokes_even_when_avatar_storage_cannot_be_built(monkeypatch):
+    # 저장소를 만들다 실패해도(잘못된 접속 정보) 표식·세션 폐기·외부 토큰 철회는 해야 한다.
+    from contextlib import asynccontextmanager
+
+    from app.shared.infrastructure.config.storage import StorageConfig
+    from app.worker.tasks import account_cleanup as task_mod
+
+    sessions, marker, dispatched = _Sessions(), _Marker(), []
+
+    class _Redis:
+        async def delete(self, *keys):
+            pass
+
+        async def aclose(self):
+            pass
+
+    class _Factory:
+        @asynccontextmanager
+        async def begin(self):
+            yield None
+
+    class _DeletedUsers:
+        def __init__(self, session):
+            pass
+
+        async def is_deleted(self, user_id):
+            return True
+
+    bad = StorageConfig.model_construct(
+        backend="s3",
+        endpoint_url="acct.r2.cloudflarestorage.com",  # 스킴 없음 — boto3 ValueError
+        region="auto",
+        access_key_id="k",
+        secret_access_key=SecretStr("s"),
+        avatar_bucket="avatars",
+        avatar_public_url="https://cdn.example.com",
+        export_bucket="exports",
+    )
+    settings = SimpleNamespace(
+        storage=bad,
+        redis=SimpleNamespace(auth_url="redis://unused"),
+        auth=SimpleNamespace(access_token_expire_minutes=15),
+    )
+    monkeypatch.setattr(task_mod, "get_settings", lambda: settings)
+    monkeypatch.setattr(task_mod, "get_worker_session_factory", lambda: _Factory())
+    monkeypatch.setattr(task_mod, "UserRepository", _DeletedUsers)
+    monkeypatch.setattr(task_mod.Redis, "from_url", lambda *a, **kw: _Redis())
+    monkeypatch.setattr(task_mod, "AuthTokenCache", lambda *a: None)
+    monkeypatch.setattr(task_mod, "SessionService", lambda *a: sessions)
+    monkeypatch.setattr(task_mod, "RedisDeletedAccountMarker", lambda *a: marker)
+    monkeypatch.setattr(
+        task_mod.revoke_account_tokens_task,
+        "apply_async",
+        lambda args, queue: dispatched.append(args),
+    )
+
+    await task_mod.finish_account_deletion_task.run("usr_p", "old.webp", "ref1")
+    assert sessions.revoked == ["usr_p"] and marker.marked == ["usr_p"]
+    assert dispatched == [["ref1"]]
+
+
+async def test_local_avatar_remove_translates_os_errors(tmp_path):
+    (tmp_path / "dir.webp").mkdir()  # 디렉토리는 unlink 가 OSError
+    with pytest.raises(StorageUnavailableException):
+        await LocalAvatarStorage(str(tmp_path)).remove("dir.webp")
+    await LocalAvatarStorage(str(tmp_path)).remove("missing.webp")  # 없는 것은 오류 아님
 
 
 async def test_refresh_refuses_deleted_account():

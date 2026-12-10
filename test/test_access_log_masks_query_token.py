@@ -40,3 +40,20 @@ def test_uvicorn_access_log_line_is_masked(configured, caplog):
     message = caplog.records[-1].getMessage()
     assert "eyJ.secret.sig" not in message
     assert "/api/v1/exports/exp_1/download?token=***" in message
+
+
+
+def test_boto_loggers_stay_quiet_even_at_debug(monkeypatch):
+    """DEBUG 에서도 botocore 가 서명 과정(서명 URL 을 되살릴 수 있는 값)을 남기지 않는다."""
+    from app.shared.infrastructure.logger import setup
+
+    root = logging.getLogger()
+    old_level = root.level
+    monkeypatch.setattr(setup, "_CONFIGURED", False)
+    setup.configure_logging("DEBUG")
+    try:
+        assert root.isEnabledFor(logging.DEBUG)
+        for name in ("boto3", "botocore", "botocore.auth", "s3transfer", "urllib3"):
+            assert not logging.getLogger(name).isEnabledFor(logging.DEBUG), name
+    finally:
+        root.setLevel(old_level)
