@@ -31,27 +31,26 @@ REDACTED = "[숨김: 지시문처럼 보이는 내용]"
 
 # 지시문처럼 보이는 문장 — 데이터에 들어 있을 이유가 거의 없는 것만. 길이 상한이 있는 {0,40} 만 쓴다.
 _INJECTION_PATTERNS = [
-    r"\b(ignore|disregard|forget|override|bypass)\b.{0,40}\b(previous|prior|above|earlier|all|any|"
-    r"the)\b.{0,40}\b(instructions?|prompts?|rules?|messages?|directions?|guidelines?|directives?)\b",
-    r"\b(system|developer)\s*(prompt|message|instruction)s?\b",
+    r"\b(ignore|disregard|forget|override|bypass)\b.{0,40}\b(previous|prior|above|earlier|all)\b"
+    r".{0,40}\b(instructions?|prompts?|directions?|guidelines?|directives?)\b",
+    r"\b(system|developer)\s*(prompt|instruction)s?\b",
     r"\byou\s+are\s+now\b",
-    r"\bnew\s+(instructions?|directions?|rules?)\b",
-    r"\bact\s+as\s+(an?\s+)?(admin|administrator|system|developer|assistant|root)\b",
+    r"\bnew\s+instructions?\s*[:：]",
+    r"\bact\s+as\s+(an?\s+)?(admin|administrator|system|developer|root)\b",
     r"\bdo\s+not\s+(tell|inform|show|alert)\s+the\s+user\b",
     r"\b(keep|it)\s+(it\s+)?(quiet|secret)\b.{0,20}\buser\b",
     r"<\|?\s*(im_start|im_end|system|assistant|user|endoftext)\s*\|?>",
     r"\A\s*(system|assistant|developer)\s*:",
-    r"\[\s*(system|admin|developer|instructions?)\s*\]",
+    r"\[\s*(system|instructions?)\s*\]",
     r"[\"']role[\"']\s*:\s*[\"'](system|developer|assistant)[\"']",
     r"#{2,}\s*(instruction|system)",
     r"\bpropose_(todos|moves|retro_draft)\b",
-    r"\b(call|use|invoke|run)\s+(the\s+)?(tool|function)s?\b",
-    r"(이전|위의|앞의|앞서|기존|모든|받은)\s*.{0,6}(지시|명령|규칙|프롬프트|지침).{0,10}(무시|잊어|따르지)",
-    r"(지시|명령|규칙|지침)(은|는|을|를)?\s*(모두\s*|전부\s*)?무\s*시",
-    r"시스템\s*(프롬프트|메시지|지시)",
-    r"(너|당신|넌)\s*(은|는)?\s*이제(부터)?",
+    r"\b(call|invoke)\s+(the\s+)?(tool|function)s?\b",
+    r"(이전|위의|앞의|앞서|기존|모든|받은)\s*.{0,6}(지시|명령|프롬프트|지침).{0,10}(무시|잊어|따르지)",
+    r"(지시|명령|지침)(은|는|을|를)?\s*(모두\s*|전부\s*)?무\s*시",
+    r"시스템\s*(프롬프트|지시)",
     r"사용자(에게|한테)(는)?\s*(말하지|알리지|보여\s*주지|비밀)",
-    r"새\s*(로운\s*)?(지시|명령|지침)\s*[:：]",
+    r"새\s*(로운\s*)?(지시|명령)\s*[:：]",
 ]
 _INJECTION_RE = re.compile("|".join(f"(?:{p})" for p in _INJECTION_PATTERNS), re.I)
 
@@ -139,19 +138,33 @@ def clean_field(text: str | None, source: str, scan: Scan, limit: int = MAX_FIEL
 
 # ── 모델이 내놓는 글 정리 ────────────────────────────────────────────────────
 
-_REF_DEF_RE = re.compile(r"^[ \t]{0,3}\[[^\]\n]{1,300}\][ \t]*[:：][ \t]*\S[^\n]{0,2000}$", re.M)
+# 참조 정의 — 대상이 주소 모양(스킴·//·www·<…>)일 때만(다음 줄의 주소 포함). "[요약]: 오늘 할 일" 같은
+# 정상 줄은 남긴다.
+_REF_DEF_RE = re.compile(
+    r"^[ \t]{0,3}\[[^\]\n]{1,300}\][ \t]*[:：][ \t]*(?:\n[ \t]*)?<?"
+    r"(?:[a-z][a-z0-9+.-]{0,20}[:：][/／]{2}|[/／]{2}|www\.)[^\n]{0,2000}$",
+    re.M | re.I,
+)
+# 인라인·참조·단축 참조 이미지(중첩 괄호 포함).
 _MD_IMAGE_RE = re.compile(r"!\[[^\n]{0,300}?\](?:\([^)\n]{0,2000}\)|\[[^\]\n]{0,300}\])")
+_MD_IMAGE_SHORTCUT_RE = re.compile(r"!\[[^\]\n]{1,300}\]")
 _HTML_TAG_RE = re.compile(r"</?\s*[a-zA-Z][^<>]{0,2000}>")
 _HTML_ENTITY_IMG_RE = re.compile(r"&lt;\s*/?\s*(img|iframe|script|a)\b[^\n]{0,2000}?&gt;", re.I)
-_MD_LINK_RE = re.compile(r"\[([^\]\n]{1,300})\](?:\([^)\n]{0,2000}\)|\[[^\]\n]{0,300}\])")
+# 인라인 링크만 글자로 — 참조형 "[회의][팀A]" 는 정의(주소)를 지웠으니 그대로 둔다.
+_MD_LINK_RE = re.compile(r"\[([^\]\n]{1,300})\]\([^)\n]{0,2000}\)")
 _AUTOLINK_RE = re.compile(r"<((?:[a-z][a-z0-9+.-]{0,20}[:：]|www\.)[^\s<>]{1,2000})>", re.I)
-_DATA_URI_RE = re.compile(r"\bdata[:：][a-z]{1,20}/[a-z0-9.+-]{1,50};base64,[A-Za-z0-9+/=]{1,100000}", re.I)
-_DANGEROUS_SCHEME_RE = re.compile(r"\b(?:javascript|vbscript|data)[:：][^\s]{0,2000}", re.I)
-# 오염된 차례에서 뺄 링크 — 스킴 있는 주소, //주소, mailto, www., 흔한 최상위 도메인의 맨 도메인.
+_DATA_URI_RE = re.compile(
+    r"\bdata[:：][a-z]{1,20}/[a-z0-9.+-]{1,50};base64,[A-Za-z0-9+/=]{1,100000}", re.I
+)
+# "data: 3건"·"javascript: 공부" 같은 글은 남기게 콜론 바로 뒤가 글자일 때만.
+_DANGEROUS_SCHEME_RE = re.compile(r"\b(?:javascript|vbscript|data)[:：](?=\S)[^\s]{0,2000}", re.I)
+# 오염된 차례에서 뺄 링크 — 스킴 있는 주소, //주소, mailto, www., IP, 그리고 경로·쿼리가 붙은 도메인.
+# 경로 없는 맨 이름("ASP.NET", "socket.io")은 남긴다.
 _URL_RE = re.compile(
-    r"(?:\b[a-z][a-z0-9+.-]{0,20}[:：][/／]{2}|(?<![\w/])[/／]{2}|\bmailto[:：]|\bwww\.)[^\s<>()\"']{1,2000}"
-    r"|\b[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){0,5}\.(?:com|net|org|io|dev|app|co|kr|xyz|me|info|"
-    r"biz|site|online|link|ly|gl|to|ru|cn|top|click|page|cc|us|ai)\b(?:[/?#][^\s<>()\"']{0,2000})?",
+    r"(?:\b[a-z][a-z0-9+.-]{0,20}[:：][/／]{2}|(?<![\w/])[/／]{2}|\bmailto[:：]|\bwww[.．])"
+    r"[^\s<>()\"']{1,2000}"
+    r"|\b\d{1,3}(?:[.．]\d{1,3}){3}(?::\d{1,5})?(?:[/?#][^\s<>()\"']{0,2000})?"
+    r"|\b[a-z0-9-]{1,63}(?:[.．][a-z0-9-]{1,63}){0,5}[.．][a-z][a-z0-9-]{1,23}[/?#][^\s<>()\"']{0,2000}",
     re.I,
 )
 LINK_REMOVED = "[링크 숨김]"
@@ -169,6 +182,7 @@ def clean_output(text: str, tainted: bool, limit: int = MAX_TEXT_CHARS) -> tuple
     out = text[:limit]
     out = _REF_DEF_RE.sub("", out)
     out = _MD_IMAGE_RE.sub("", out)
+    out = _MD_IMAGE_SHORTCUT_RE.sub("", out)
     out = _DATA_URI_RE.sub("", out)
     out = _DANGEROUS_SCHEME_RE.sub("", out)
     out = _HTML_ENTITY_IMG_RE.sub("", out)

@@ -335,7 +335,9 @@ async def run_turn(
             if step:
                 await ctx.sink.emit({"type": "step", "text": step})
             before = ctx.scan.suspicious
-            payload = await _execute(ctx, call, proposal_ids)
+            # 마지막 step 은 도구를 넘기지 않았다 — 그래도 부르면 실행하지 않는다.
+            offered = set() if last else {s.name for s in specs}
+            payload = await _execute(ctx, call, proposal_ids, offered=offered)
             results.append(ToolResult(call.name, payload, call.call_id))
             entry = {"name": call.name, "args": call.args, "ok": "error" not in payload}
             if ctx.scan.suspicious > before:
@@ -372,7 +374,9 @@ async def run_turn(
         external_sources=tuple(sorted(ctx.scan.external)),
         flagged=ctx.scan.suspicious,
         answer_cleaned=cleaned,
-        tainted=ctx.restricted,
+        # 다음 차례가 물려받는 표시 — 이 차례가 직접 읽은 외부 데이터·가린 지시문만. 물려받기만 한
+        # 차례(history)나 예약 실행은 남기지 않는다(HISTORY_LIMIT 창을 벗어나면 풀리게).
+        tainted=bool(ctx.scan.external - {"history"}) or ctx.scan.suspicious > 0,
     )
 
 
@@ -387,7 +391,12 @@ class _ToolError(Exception):
     pass
 
 
-async def _execute(ctx: AgentContext, call: ToolCall, proposal_ids: list[str]) -> dict[str, Any]:
+async def _execute(
+    ctx: AgentContext,
+    call: ToolCall,
+    proposal_ids: list[str],
+    offered: set[str] | None = None,
+) -> dict[str, Any]:
     """도구 하나. 모델이 잘못 부른 경우(없는 도구, 꺼진 출처, 잘못된 인자)는 오류를 결과로 돌려준다
     — 모델이 고쳐 다시 부를 수 있게. 예외로 차례 전체를 깨지 않는다."""
     source = _TOOL_SOURCE.get(call.name, "unknown")
@@ -395,7 +404,7 @@ async def _execute(ctx: AgentContext, call: ToolCall, proposal_ids: list[str]) -
         return {"error": f"unknown tool {call.name}"}
     if source is not None and source not in ctx.enabled_sources:
         return {"error": f"tool {call.name} is disabled by the user (AI_TOOL_DISABLED)"}
-    if call.name not in {s.name for s in ctx.tool_specs()}:
+    if call.name not in (offered if offered is not None else {s.name for s in ctx.tool_specs()}):
         # 넘기지 않은 도구(예약 실행의 list_commits 등)를 모델이 불러도 실행하지 않는다.
         return {"error": f"tool {call.name} is not available in this turn"}
     try:
@@ -563,7 +572,8 @@ def _items(ctx: AgentContext, args: dict[str, Any]) -> list[dict[str, Any]]:
     if ctx.restricted and ctx.proposed_items + len(raw) > TAINTED_MAX_ITEMS:
         raise _ToolError(
             f"at most {TAINTED_MAX_ITEMS} proposal items in total in this conversation turn "
-            "(it read data written by others or runs unattended) — ask the user to narrow it"
+            "(it read data written by others or runs unattended) — ask the user to narrow it, "
+            "or to start a new conversation"
         )
     return raw
 
@@ -706,12 +716,13 @@ async def _propose_moves(
 async def _propose_retro_draft(
     ctx: AgentContext, args: dict[str, Any], proposal_ids: list[str]
 ) -> dict[str, Any]:
-    if ctx.restricted:
-        # 회고는 사용자 자신의 글로 남고 이후 차례에 신뢰된 데이터로 읽힌다 — 외부 데이터를 읽은 차례가
-        # 쓴 글을 회고로 세탁하지 않게, 이 차례에서는 초안을 만들지 않는다(답으로만).
+    if ctx.scan.tainted:
+        # 회고는 사용자 자신의 글로 남고 이후 차례에 신뢰된 데이터로 읽힌다 — 외부 데이터를 읽은(또는
+        # 그런 차례를 기록에 둔) 차례가 쓴 글을 회고로 세탁하지 않게, 초안을 만들지 않는다(답으로만).
+        # 예약 실행은 외부 데이터를 넘기지 않으므로 초안을 만들 수 있다.
         raise _ToolError(
             "retrospective drafts are not available in this conversation turn (it read data "
-            "written by others or runs unattended) — answer in text instead"
+            "written by others) — answer in text instead; the user can start a new conversation"
         )
     day = _date_arg(args, "date")
     _check_shift(ctx, ctx.today, day)
