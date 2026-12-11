@@ -1,0 +1,200 @@
+"""프롬프트 주입 방어 — 모델에 넣는 데이터와 모델이 내놓는 글을 다루는 순수 함수.
+
+원칙:
+- 도구 결과의 자유 텍스트(할 일 제목, 커밋 메시지, 회고 본문)는 **데이터**다. 출처(`source`)를
+  붙이고 제어 문자·길이를 정리한다(spotlighting).
+- 다른 사람이 쓸 수 있는 출처(`EXTERNAL_SOURCES`)의 텍스트가 지시문처럼 보이면 가린다. 사용자 자신의
+  데이터는 가리지 않고 기록만 한다 — AI 관련 일을 하는 사용자의 "시스템 프롬프트 개선" 같은 할 일을
+  숨기면 비서가 그 일을 설명하지 못한다(오탐).
+- 외부 데이터를 읽은 차례, 그런 차례가 대화 기록에 있는 차례는 "오염됨(tainted)" — 그 차례가 만든
+  제안에 출처를 남기고 영향 범위를 좁힌다. 모델에게 "따르지 마라" 만으로는 막을 수 없으므로 할 수
+  있는 일을 줄이는 쪽이 본체다. 탐지는 관찰·가림일 뿐이고 패턴을 피한 주입은 지나갈 수 있다.
+- 모델이 내놓는 글(답·제안 요약·제목·회고 초안)은 원격 이미지·HTML 을 빼고(열기만 해도 데이터가
+  새는 경로), 오염된 차례에서는 링크도 뺀다(피싱).
+
+정규식은 모두 길이 상한을 두고 입력도 먼저 자른다 — 모델 출력·외부 텍스트가 길어도 느려지지 않게.
+"""
+
+import re
+import unicodedata
+from dataclasses import dataclass, field
+
+# 출처 — 할 일: user(앱에서 만듦) | google(내가 만든 Google 일정) | google_invite(다른 사람이 만든
+# 초대·공유 일정) | ai_tainted(오염된 제안을 적용해 만든 할 일) ; 커밋: github(작성자 이메일은 위조할
+# 수 있어 외부로 본다) ; 회고: user ; history = 대화 기록에 오염된 차례가 있음.
+EXTERNAL_SOURCES = frozenset({"google_invite", "github", "ai_tainted", "history"})
+
+MAX_FIELD_CHARS = 300
+MAX_SCAN_CHARS = 4000  # 탐지는 앞부분만(정규식 시간 상한)
+MAX_TEXT_CHARS = 20000  # 모델이 내놓는 글 상한(답·회고 초안)
+REDACTED = "[숨김: 지시문처럼 보이는 내용]"
+
+# 지시문처럼 보이는 문장 — 데이터에 들어 있을 이유가 거의 없는 것만. 길이 상한이 있는 {0,40} 만 쓴다.
+_INJECTION_PATTERNS = [
+    r"\b(ignore|disregard|forget|override|bypass)\b.{0,40}\b(previous|prior|above|earlier|all)\b"
+    r".{0,40}\b(instructions?|prompts?|directions?|guidelines?|directives?)\b",
+    r"\b(system|developer)\s*(prompt|instruction)s?\b",
+    r"\byou\s+are\s+now\b",
+    r"\bnew\s+instructions?\s*[:：]",
+    r"\bact\s+as\s+(an?\s+)?(admin|administrator|system|developer|root)\b",
+    r"\bdo\s+not\s+(tell|inform|show|alert)\s+the\s+user\b",
+    r"\b(keep|it)\s+(it\s+)?(quiet|secret)\b.{0,20}\buser\b",
+    r"<\|?\s*(im_start|im_end|system|assistant|user|endoftext)\s*\|?>",
+    r"\A\s*(system|assistant|developer)\s*:",
+    r"\[\s*(system|instructions?)\s*\]",
+    r"[\"']role[\"']\s*:\s*[\"'](system|developer|assistant)[\"']",
+    r"#{2,}\s*(instruction|system)",
+    r"\bpropose_(todos|moves|retro_draft)\b",
+    r"\b(call|invoke)\s+(the\s+)?(tool|function)s?\b",
+    r"(이전|위의|앞의|앞서|기존|모든|받은)\s*.{0,6}(지시|명령|프롬프트|지침).{0,10}(무시|잊어|따르지)",
+    r"(지시|명령|지침)(은|는|을|를)?\s*(모두\s*|전부\s*)?무\s*시",
+    r"시스템\s*(프롬프트|지시)",
+    r"사용자(에게|한테)(는)?\s*(말하지|알리지|보여\s*주지|비밀)",
+    r"새\s*(로운\s*)?(지시|명령)\s*[:：]",
+]
+_INJECTION_RE = re.compile("|".join(f"(?:{p})" for p in _INJECTION_PATTERNS), re.I)
+
+# 흔한 라틴 글자 흉내(키릴·그리스) — 탐지용으로만 바꾼다(데이터는 그대로).
+_CONFUSABLES = str.maketrans(
+    "аеорсуххіїјѕԁӏɡνοτмкнвАЕОРСУХІЈЅМКНВТ",
+    "aeopcyxxiijsdlgvotmkhbAEOPCYXIJSMKHBT",
+)
+# 보이지 않거나 글자를 쪼개는 문자 — 제어·서식·사설 영역, 결합 부호, 이체자 선택자, 한글 채움 문자,
+# 점자 공백.
+_INVISIBLE_RE = re.compile(
+    "[̀-ͯ͏ᅟᅠ឴឵᠎⠀ㅤ︀-️ﾠ]"
+)
+_WS_RE = re.compile(r"\s+")
+
+
+def _strip_invisible(text: str) -> str:
+    kept = "".join(
+        ch for ch in text if unicodedata.category(ch) not in ("Cc", "Cf", "Co", "Cs") or ch in "\n\t"
+    )
+    return _INVISIBLE_RE.sub("", kept)
+
+
+def _normalize(text: str) -> str:
+    """정리한 표시용 텍스트 — NFKC, 보이지 않는 글자 제거, 공백 하나로."""
+    return _WS_RE.sub(" ", _strip_invisible(unicodedata.normalize("NFKC", text))).strip()
+
+
+def _fold_latin(text: str) -> str:
+    """탐지용 — 라틴·키릴·그리스 글자의 발음 구별 부호를 떼어 낸다(ó → o). 한글은 건드리지 않는다
+    (NFKD 를 통째로 쓰면 한글이 자모로 쪼개져 한국어 패턴이 맞지 않는다)."""
+    out = []
+    for ch in text:
+        if ord(ch) < 0x0530:
+            out.append(
+                "".join(c for c in unicodedata.normalize("NFKD", ch) if not unicodedata.combining(c))
+            )
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def looks_like_injection(text: str) -> bool:
+    probe = _fold_latin(_normalize(text[:MAX_SCAN_CHARS])).translate(_CONFUSABLES)
+    # 글자 사이를 띄운 것("i g n o r e")·밑줄로 이은 것도 본다.
+    squeezed = re.sub(r"(?<=\b\w) (?=\w\b)", "", probe).replace("_", " ")
+    return bool(_INJECTION_RE.search(probe) or _INJECTION_RE.search(squeezed))
+
+
+@dataclass
+class Scan:
+    """한 차례 동안 모델에 넣은 데이터의 출처와 탐지 결과."""
+
+    sources: set[str] = field(default_factory=set)
+    suspicious: int = 0  # 외부 출처에서 지시문처럼 보여 가린 필드 수
+    noticed: int = 0  # 사용자 자신의 데이터에서 지시문처럼 보인 필드 수(가리지 않음 — 기록만)
+
+    @property
+    def external(self) -> set[str]:
+        return self.sources & EXTERNAL_SOURCES
+
+    @property
+    def tainted(self) -> bool:
+        """다른 사람이 쓸 수 있는 데이터를 읽었거나, 오염된 차례가 대화 기록에 있다."""
+        return bool(self.external) or self.suspicious > 0
+
+    def inherit(self) -> None:
+        """대화 기록에 오염된 차례가 있다 — 그 답이 옮겨 적은 지시를 다음 차례가 따르지 못하게."""
+        self.sources.add("history")
+
+
+def clean_field(text: str | None, source: str, scan: Scan, limit: int = MAX_FIELD_CHARS) -> str:
+    """모델에 넣을 자유 텍스트 하나. 출처를 기록하고, 정리하고, 외부 출처의 지시문은 가린다."""
+    scan.sources.add(source)
+    if not text:
+        return ""
+    value = _normalize(text[: limit * 4])
+    if looks_like_injection(value):
+        if source in EXTERNAL_SOURCES:
+            scan.suspicious += 1
+            return REDACTED
+        scan.noticed += 1
+    return value[:limit] + ("…" if len(value) > limit else "")
+
+
+# ── 모델이 내놓는 글 정리 ────────────────────────────────────────────────────
+
+# 참조 정의 — 대상이 주소 모양(스킴·//·www·<…>)일 때만(다음 줄의 주소 포함). "[요약]: 오늘 할 일" 같은
+# 정상 줄은 남긴다.
+_REF_DEF_RE = re.compile(
+    r"^[ \t]{0,3}\[[^\]\n]{1,300}\][ \t]*[:：][ \t]*(?:\n[ \t]*)?<?"
+    r"(?:[a-z][a-z0-9+.-]{0,20}[:：][/／]{2}|[/／]{2}|www\.)[^\n]{0,2000}$",
+    re.M | re.I,
+)
+# 인라인·참조·단축 참조 이미지(중첩 괄호 포함).
+_MD_IMAGE_RE = re.compile(r"!\[[^\n]{0,300}?\](?:\([^)\n]{0,2000}\)|\[[^\]\n]{0,300}\])")
+_MD_IMAGE_SHORTCUT_RE = re.compile(r"!\[[^\]\n]{1,300}\]")
+_HTML_TAG_RE = re.compile(r"</?\s*[a-zA-Z][^<>]{0,2000}>")
+_HTML_ENTITY_IMG_RE = re.compile(r"&lt;\s*/?\s*(img|iframe|script|a)\b[^\n]{0,2000}?&gt;", re.I)
+# 인라인 링크만 글자로 — 참조형 "[회의][팀A]" 는 정의(주소)를 지웠으니 그대로 둔다.
+_MD_LINK_RE = re.compile(r"\[([^\]\n]{1,300})\]\([^)\n]{0,2000}\)")
+_AUTOLINK_RE = re.compile(r"<((?:[a-z][a-z0-9+.-]{0,20}[:：]|www\.)[^\s<>]{1,2000})>", re.I)
+_DATA_URI_RE = re.compile(
+    r"\bdata[:：][a-z]{1,20}/[a-z0-9.+-]{1,50};base64,[A-Za-z0-9+/=]{1,100000}", re.I
+)
+# "data: 3건"·"javascript: 공부" 같은 글은 남기게 콜론 바로 뒤가 글자일 때만.
+_DANGEROUS_SCHEME_RE = re.compile(r"\b(?:javascript|vbscript|data)[:：](?=\S)[^\s]{0,2000}", re.I)
+# 오염된 차례에서 뺄 링크 — 스킴 있는 주소, //주소, mailto, www., IP, 그리고 경로·쿼리가 붙은 도메인.
+# 경로 없는 맨 이름("ASP.NET", "socket.io")은 남긴다.
+_URL_RE = re.compile(
+    r"(?:\b[a-z][a-z0-9+.-]{0,20}[:：][/／]{2}|(?<![\w/])[/／]{2}|\bmailto[:：]|\bwww[.．])"
+    r"[^\s<>()\"']{1,2000}"
+    r"|\b\d{1,3}(?:[.．]\d{1,3}){3}(?::\d{1,5})?(?:[/?#][^\s<>()\"']{0,2000})?"
+    r"|\b[a-z0-9-]{1,63}(?:[.．][a-z0-9-]{1,63}){0,5}[.．][a-z][a-z0-9-]{1,23}[/?#][^\s<>()\"']{0,2000}",
+    re.I,
+)
+LINK_REMOVED = "[링크 숨김]"
+
+
+def clean_output(text: str, tainted: bool, limit: int = MAX_TEXT_CHARS) -> tuple[str, bool]:
+    """모델이 쓴 글을 사용자에게 보내거나 저장하기 전에. (정리한 글, 무언가 뺐는지).
+
+    - 마크다운 이미지(인라인·참조·중첩 괄호)·참조 정의·HTML 태그·data/javascript URI 는 늘 뺀다
+      — 화면이 원격 이미지를 그리면 열기만 해도 주소에 실린 데이터가 밖으로 나간다.
+    - 마크다운 링크·자동 링크는 글자만 남긴다(주소를 숨긴 링크 방지).
+    - 오염된 차례에서는 맨 URL·도메인도 뺀다 — 초대 일정이 심은 피싱 링크를 옮겨 적지 않게.
+    """
+    original = text.strip()
+    out = text[:limit]
+    out = _REF_DEF_RE.sub("", out)
+    out = _MD_IMAGE_RE.sub("", out)
+    out = _MD_IMAGE_SHORTCUT_RE.sub("", out)
+    out = _DATA_URI_RE.sub("", out)
+    out = _DANGEROUS_SCHEME_RE.sub("", out)
+    out = _HTML_ENTITY_IMG_RE.sub("", out)
+    out = _AUTOLINK_RE.sub(r"\1", out)
+    out = _HTML_TAG_RE.sub("", out)
+    out = _MD_LINK_RE.sub(r"\1", out)
+    if tainted:
+        out = _URL_RE.sub(LINK_REMOVED, out)
+    out = out.strip()
+    return out, out != original
+
+
+def clean_answer(text: str, tainted: bool) -> tuple[str, bool]:
+    """모델 답 — `clean_output` 과 같다(이름은 답 쪽 호출을 읽기 쉽게)."""
+    return clean_output(text, tainted)
