@@ -780,7 +780,7 @@ async def test_usage_learning_metrics(factory):
         learning = LearningService(BehaviorRepository(s), AiSettingsRepository(s))
         usage = AiUsageService(AiUsageRepository(s), UserRepository(s), 50, 1000)
         report = await GetAiUsageUseCase(usage, learning).execute(
-            _USER, now=datetime.now(UTC)
+            _USER, now=_NOW
         )
     m = report.learning
     assert m is not None and m.enabled and not m.ready
