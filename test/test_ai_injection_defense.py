@@ -525,6 +525,20 @@ async def test_unattended_can_draft_retro_and_does_not_taint_conversation():
     assert not out.tainted  # 다음 차례로 넘기지 않는다
 
 
+async def test_unattended_run_does_not_see_ai_tainted_retros():
+    """예약 실행은 ai_tainted 회고를 넘기지 않는다 — 다만 빈 날 계산에는 그 회고도
+    센다."""
+    calls = (ToolCall("search_retros", {"q": "어제"}),
+             ToolCall("list_retros", {"from": "2026-12-09", "to": "2026-12-09"}))
+    model = _Model([ModelTurn(text=None, calls=calls), ModelTurn(text="확인했어요")])
+    ctx = _ctx(retros=_TaintedRetros(), unattended=True)
+    out = await run_turn(ctx, [], model)
+    searched, listed = (r.payload for r in model.seen_history[1][-1].results)
+    assert searched["retros"] == [] and listed["retros"] == []
+    assert listed["days_without_daily"] == []
+    assert not out.tainted and ctx.scan.suspicious == 0
+
+
 async def test_inherited_taint_is_not_re_stored():
     """물려받기만 한 차례의 답은 오염으로 저장하지 않는다 — HISTORY_LIMIT 창을 벗어나면 풀린다."""
     clean = [t for t in _TODOS if t.origin == "user"]
