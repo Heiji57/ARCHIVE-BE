@@ -6,7 +6,8 @@
 - 설정에서 끈 출처의 도구는 모델에게 넘기지 않고, 불러도 오류 결과만 돌려준다.
 """
 
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime
 
 import pytest
 from _testdb import require_test_db_url
@@ -25,6 +26,7 @@ from app.ai.application.use_cases.proposals import ProposalsUseCase
 from app.ai.application.use_cases.usage import AiUsageService
 from app.ai.domain.exceptions.exceptions import (
     AiProposalAlreadyAppliedException,
+    AiProposalConfirmRequiredException,
     AiProposalStaleException,
 )
 from app.ai.domain.models.agent import ModelTurn, ToolCall
@@ -84,8 +86,10 @@ class _ScriptedModel:
         self._turns = turns
         self.seen_tools: list[list[str]] = []
         self.seen_history: list[list] = []
+        self.seen_system: list[str] = []
 
     async def generate(self, system, history, tools):
+        self.seen_system.append(system)
         self.seen_tools.append([t.name for t in tools])
         self.seen_history.append(list(history))
         return self._turns.pop(0)
@@ -305,8 +309,65 @@ async def test_retro_draft_apply_and_undo(factory):
         assert (await JournalEntryRepository(s).find_by_id(entry_id, _USER)).content.startswith(
             "오늘"
         )
+        day = date(2026, 11, 16)
+        listed = await _retro_port(s).list_range(_USER, day, day)
+        assert [(r["id"], r["date"], r["type"], r["origin"]) for r in listed] == [
+            (entry_id, "2026-11-16", "daily", "user")
+        ]
         await _proposals(s).undo(_USER, outcome.proposal_ids[0])
         assert await JournalEntryRepository(s).find_by_id(entry_id, _USER) is None
+        assert await _retro_port(s).list_range(_USER, day, day) == []
+
+
+async def test_tainted_retro_draft_needs_confirmation_and_keeps_its_origin(factory):
+    """커밋을 읽은 차례의 회고 초안 — 확인 없이 적용하면 409, 확인하면 회고에 `ai_tainted` 가 남고
+    사용자가 고쳐도 지워지지 않는다(이후 AI 차례가 외부 데이터로 읽는다)."""
+    from app.ai.domain.models.conversation import Proposal
+
+    day = date(2026, 11, 16)
+    async with factory.begin() as s:
+        proposal = await ProposalRepository(s).save(
+            Proposal(
+                id="prop_tainted_retro",
+                user_id=_USER,
+                conversation_id=None,
+                kind="retro_draft",
+                payload={
+                    "summary": "초안",
+                    "items": [
+                        {
+                            "key": "i1",
+                            "todoId": None,
+                            "title": day.isoformat(),
+                            "before": None,
+                            "after": {"date_key": day.isoformat(), "content": "커밋으로 쓴 글"},
+                            "clash": [],
+                        }
+                    ],
+                    "provenance": {
+                        "tainted": True,
+                        "sources": ["github"],
+                        "flagged": 0,
+                        "unattended": False,
+                    },
+                },
+                created_at=datetime.now(UTC),
+            )
+        )
+        with pytest.raises(AiProposalConfirmRequiredException):
+            await _proposals(s).apply(_USER, proposal.id, None)
+        applied = await _proposals(s).apply(_USER, proposal.id, None, confirm_untrusted=True)
+        entry_id = applied.applied["i1"]["entry_id"]
+        entries = JournalEntryRepository(s)
+        entry = await entries.find_by_id(entry_id, _USER)
+        assert entry is not None and entry.external_origin == "ai_tainted"
+        await entries.save(replace(entry, content="내가 다시 쓴 글"))
+        s.expire_all()  # 캐시가 아니라 DB 값을 본다 — merge 가 출처 컬럼을 건드리지 않았는지
+        [listed] = await _retro_port(s).list_range(_USER, day, day)
+        assert listed["origin"] == "ai_tainted"
+        edited = await entries.find_by_id(entry_id, _USER)
+        assert edited is not None and edited.content == "내가 다시 쓴 글"
+        assert edited.external_origin == "ai_tainted"
 
 
 async def test_turn_waits_until_user_message_is_visible(factory):
@@ -400,6 +461,97 @@ async def test_last_step_is_forced_to_answer_in_text():
     model = _ScriptedModel([loop] * (MAX_STEPS - 1) + [ModelTurn(text="정리했어요")])
     outcome = await run_turn(_bare_ctx(), [], model)
     assert model.seen_tools[-1] == [] and outcome.text == "정리했어요"
+    # 마지막 차례만 도구가 없다는 것을 지시문으로도 알린다 — 없는 도구 이름을 지어 부르지 않게.
+    assert "final step" in model.seen_system[-1]
+    assert "final step" not in model.seen_system[0]
+
+
+async def test_tool_call_on_last_step_ends_with_exhausted_message():
+    """도구를 넘기지 않은 마지막 차례에도 모델이 도구를 부르면(지어낸 이름 포함) 실행하지 않고,
+    '구체적으로 말해 달라' 대신 범위를 나눠 달라는 문구로 끝낸다."""
+    from app.ai.application.services.agent import MAX_STEPS
+
+    loop = ModelTurn(text=None, calls=(ToolCall("get_settings", {}),))
+    made_up = ModelTurn(text=None, calls=(ToolCall("propose_retrospective", {"date": "x"}),))
+    model = _ScriptedModel([loop] * (MAX_STEPS - 1) + [made_up])
+    outcome = await run_turn(_bare_ctx(), [], model)
+    assert outcome.text == "한 번에 처리하기엔 범위가 넓었어요. 기간을 나눠 다시 요청해 주세요."
+    assert outcome.tool_log[-1] == {
+        "name": "propose_retrospective",
+        "args": {"date": "x"},
+        "ok": False,
+    }
+
+
+async def test_last_step_tool_call_after_a_proposal_keeps_proposed_message():
+    """앞 차례에 제안을 만들었으면 마지막 차례에 도구를 불러도 '제안을 만들었어요' 로 끝낸다."""
+    from app.ai.application.services.agent import MAX_STEPS
+
+    proposals = _ListProposals()
+    draft = ToolCall("propose_retro_draft", {"summary": "s", "date": "2026-11-16", "text": "글"})
+    loop = ModelTurn(text=None, calls=(ToolCall("get_settings", {}),))
+    model = _ScriptedModel(
+        [ModelTurn(text=None, calls=(draft,))]
+        + [loop] * (MAX_STEPS - 2)
+        + [ModelTurn(text=None, calls=(ToolCall("get_settings", {}),))]
+    )
+    outcome = await run_turn(_bare_ctx(proposals=proposals), [], model)
+    assert len(outcome.proposal_ids) == 1
+    assert outcome.text == "제안을 만들었어요. 확인하고 적용해 주세요."
+
+
+async def test_unknown_tool_error_lists_available_tools():
+    made_up = ToolCall("propose_retrospective", {"date": "2026-11-16"})
+    model = _ScriptedModel([ModelTurn(text=None, calls=(made_up,)), ModelTurn(text="고칠게요")])
+    await run_turn(_bare_ctx(), [], model)
+    error = model.seen_history[1][-1].results[0].payload["error"]
+    assert "unknown tool propose_retrospective" in error
+    assert "propose_retro_draft" in error and "list_retros" in error
+
+
+class _ListProposals:
+    def __init__(self) -> None:
+        self.saved: list = []
+
+    async def save(self, p):
+        self.saved.append(p)
+        return p
+
+
+class _RangeRetros:
+    async def list_range(self, user_id, start, end):
+        return [
+            {"id": "e1", "date": "2026-11-13", "type": "daily", "title": "13일"},
+            {"id": "e2", "date": "2026-11-14", "type": "weekly", "title": "주간"},
+            {"id": "e3", "date": "2026-11-15", "type": "daily", "title": "15일"},
+        ]
+
+
+async def test_list_retros_reports_days_without_daily_up_to_today():
+    """오늘은 2026-11-16(Asia/Seoul). 주간 회고만 있는 날은 비어 있는 날이고,
+    오늘 뒤는 세지 않는다."""
+    call = ToolCall("list_retros", {"from": "2026-11-13", "to": "2026-11-20"})
+    model = _ScriptedModel([ModelTurn(text=None, calls=(call,)), ModelTurn(text="ok")])
+    outcome = await run_turn(_bare_ctx(retros=_RangeRetros()), [], model)
+    payload = model.seen_history[1][-1].results[0].payload
+    assert payload["days_without_daily"] == ["2026-11-14", "2026-11-16"]
+    assert [r["id"] for r in payload["retros"]] == ["e1", "e2", "e3"]
+    assert all(r["source"] == "user" for r in payload["retros"])
+    assert outcome.tool_log[0]["ok"] is True
+
+
+async def test_list_retros_future_range_has_no_empty_days():
+    call = ToolCall("list_retros", {"from": "2026-11-20", "to": "2026-11-25"})
+    model = _ScriptedModel([ModelTurn(text=None, calls=(call,)), ModelTurn(text="ok")])
+    await run_turn(_bare_ctx(retros=_RangeRetros()), [], model)
+    assert model.seen_history[1][-1].results[0].payload["days_without_daily"] == []
+
+
+async def test_list_retros_rejects_too_long_range():
+    call = ToolCall("list_retros", {"from": "2026-10-01", "to": "2026-11-16"})
+    model = _ScriptedModel([ModelTurn(text=None, calls=(call,)), ModelTurn(text="ok")])
+    await run_turn(_bare_ctx(retros=_RangeRetros()), [], model)
+    assert "range must be" in model.seen_history[1][-1].results[0].payload["error"]
 
 
 async def test_retro_undo_keeps_user_edits(factory):

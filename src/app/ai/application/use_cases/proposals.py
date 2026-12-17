@@ -118,7 +118,8 @@ class ProposalsUseCase:
                 raise AiProposalStaleException("Todos changed since the proposal.", details=stale)
 
         applied: dict[str, Any] = {}
-        # 오염된 제안으로 만든 할 일은 출처를 남긴다 — 다음 차례에 '사용자가 쓴 데이터' 로 세탁되지 않게.
+        # 오염된 제안으로 만든 할 일·회고는 출처를 남긴다 — 다음 차례에 '사용자가 쓴 데이터' 로
+        # 세탁되지 않게.
         origin = "ai_tainted" if provenance["tainted"] else None
         for item in items:
             after = item["after"]
@@ -150,7 +151,7 @@ class ProposalsUseCase:
                 }
             else:  # retro_draft
                 entry_id = await self._retros.create_draft(
-                    user_id, after["date_key"], after["content"]
+                    user_id, after["date_key"], after["content"], origin=origin
                 )
                 applied[item["key"]] = {
                     "entry_id": entry_id,

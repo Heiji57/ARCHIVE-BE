@@ -79,11 +79,18 @@ class CommitPort(Protocol):
 
 class RetroPort(Protocol):
     async def search(self, user_id: str, query: str, limit: int) -> list[dict[str, Any]]:
-        """회고 검색 [{id, date, type, title, excerpt}]."""
+        """회고 검색 [{id, date, type, title, excerpt, origin}] — origin 은 user | ai_tainted."""
         ...
 
-    async def create_draft(self, user_id: str, date_key: str, content: str) -> str:
-        """그날 일간 회고를 만든다(POST /entries 규칙). 새 id. 이미 있으면 그 규칙의 오류."""
+    async def list_range(self, user_id: str, start: date, end: date) -> list[dict[str, Any]]:
+        """기간(양끝 포함) 안의 회고 [{id, date, type, title, origin}] — 날짜순."""
+        ...
+
+    async def create_draft(
+        self, user_id: str, date_key: str, content: str, origin: str | None = None
+    ) -> str:
+        """그날 일간 회고를 만든다(POST /entries 규칙). 새 id. 이미 있으면 그 규칙의 오류.
+        origin(`ai_tainted`)을 주면 회고에 출처로 남긴다 — 이후 차례가 '내 글' 로 읽지 않게."""
         ...
 
     async def get(self, user_id: str, entry_id: str) -> dict[str, Any] | None:
