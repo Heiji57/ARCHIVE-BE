@@ -67,18 +67,24 @@ from app.github.application.use_cases.sync_all_repositories import SyncAllReposi
 from app.github.application.use_cases.unlink_all_repositories import UnlinkAllRepositoriesUseCase
 from app.github.application.use_cases.unlink_repository import UnlinkRepositoryUseCase
 from app.github.application.use_cases.update_repository import UpdateRepositoryUseCase
-from app.github.domain.repositories.repository import ICommitDayCache, IGitHubRepositoryRepository
+from app.github.domain.repositories.repository import (
+    ICommitDayCache,
+    IConnectionCheckCache,
+    IGitHubRepositoryRepository,
+)
 from app.github.domain.repositories.retrospective_push_repository import (
     IRetrospectivePushRepository,
 )
 from app.github.infrastructure.api.github_api_client import GitHubApiClient
 from app.github.infrastructure.cache.commit_day_cache import RedisCommitDayCache
+from app.github.infrastructure.cache.connection_check_cache import RedisConnectionCheckCache
 from app.github.infrastructure.persistence.repositories.github_repository_repo import (
     GitHubRepositoryRepository,
 )
 from app.github.infrastructure.persistence.repositories.retrospective_push_repo import (
     RetrospectivePushRepository,
 )
+from app.google_calendar.application.ports import CalendarSyncScheduler
 from app.google_calendar.application.use_cases.disconnect_calendar import (
     DisconnectCalendarUseCase,
 )
@@ -113,6 +119,9 @@ from app.google_calendar.infrastructure.persistence.repositories.calendar_connec
 )
 from app.google_calendar.infrastructure.persistence.repositories.calendar_event_repo import (
     CalendarEventRepository,
+)
+from app.google_calendar.infrastructure.sync.celery_sync_scheduler import (
+    CeleryCalendarSyncScheduler,
 )
 from app.notification.application.services.notifier import Notifier
 from app.notification.application.use_cases.delete_notification import DeleteNotificationUseCase
@@ -214,6 +223,7 @@ from app.shared.infrastructure.database.transaction import (
     end_transaction,
     response_allows_commit,
 )
+from app.shared.infrastructure.http.server_timing import instrument_engine
 from app.todo.application.use_cases.add_calendar_link import AddCalendarLinkUseCase
 from app.todo.application.use_cases.batch_update_todos import BatchUpdateTodosUseCase
 from app.todo.application.use_cases.create_todo import CreateTodoUseCase
@@ -298,6 +308,7 @@ class AppProvider(Provider):
             echo=config.db.echo,
             hide_parameters=True,
         )
+        instrument_engine(engine)  # 요청별 SQL 시간 → Server-Timing `db;dur`
         return async_sessionmaker(engine, expire_on_commit=False)
 
     @provide
@@ -365,6 +376,18 @@ class AppProvider(Provider):
     def commit_day_cache(self, config: AppConfig) -> ICommitDayCache:
         redis = Redis.from_url(config.redis.cache_url, decode_responses=True)
         return RedisCommitDayCache(redis)
+
+    @provide
+    def connection_check_cache(self, config: AppConfig) -> IConnectionCheckCache:
+        redis = Redis.from_url(config.redis.cache_url, decode_responses=True)
+        return RedisConnectionCheckCache(redis)
+
+    @provide
+    def calendar_sync_scheduler(self, config: AppConfig) -> CalendarSyncScheduler:
+        redis = Redis.from_url(config.redis.cache_url, decode_responses=True)
+        return CeleryCalendarSyncScheduler(
+            redis, config.google_calendar.calendar_sync_staleness_seconds
+        )
 
     @provide
     def google_calendar_config(self, config: AppConfig) -> GoogleCalendarConfig:
@@ -1095,8 +1118,9 @@ class RequestProvider(Provider):
         oauth_repo: IOAuthConnectionRepository,
         settings_repo: IUserSettingsRepository,
         api_client: GitHubApiClient,
+        check_cache: IConnectionCheckCache,
     ) -> GetConnectionStatusUseCase:
-        return GetConnectionStatusUseCase(oauth_repo, settings_repo, api_client)
+        return GetConnectionStatusUseCase(oauth_repo, settings_repo, api_client, check_cache)
 
     @provide
     def update_repository_use_case(
@@ -1180,11 +1204,17 @@ class RequestProvider(Provider):
     @provide
     def get_calendar_events_use_case(
         self,
-        sync_use_case: SyncCalendarEventsUseCase,
         event_repo: ICalendarEventRepository,
         connection_repo: IGoogleCalendarConnectionRepository,
+        sync_scheduler: CalendarSyncScheduler,
+        calendar_config: GoogleCalendarConfig,
     ) -> GetCalendarEventsUseCase:
-        return GetCalendarEventsUseCase(sync_use_case, event_repo, connection_repo)
+        return GetCalendarEventsUseCase(
+            event_repo,
+            connection_repo,
+            sync_scheduler,
+            calendar_config.calendar_sync_staleness_seconds,
+        )
 
     @provide
     def disconnect_calendar_use_case(

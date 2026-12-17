@@ -73,6 +73,7 @@ from app.auth.presentation.requests.requests import (
 )
 from app.auth.presentation.responses.responses import (
     OAuthLinkInitResponse,
+    RefreshTokenResponse,
     TokenResponse,
     UpdateProfileResponse,
     UserResponse,
@@ -282,14 +283,14 @@ async def login(
 @router.post(
     "/token/refresh",
     status_code=status.HTTP_200_OK,
-    response_model=ApiResponse[TokenResponse],
+    response_model=ApiResponse[RefreshTokenResponse],
 )
 async def refresh_token(
     request: Request,
     response: Response,
     use_case: FromDishka[RefreshTokenUseCase],
     raw_refresh: str = Depends(extract_refresh_token),
-) -> ApiResponse[TokenResponse]:
+) -> ApiResponse[RefreshTokenResponse]:
     result = await use_case.execute(
         raw_refresh_token=raw_refresh,
         device_info=request.headers.get("user-agent"),
@@ -298,7 +299,13 @@ async def refresh_token(
     # 빈 refresh_token = grace window hit (동시 refresh race) — 기존 쿠키 유지
     if result["refresh_token"]:
         _set_refresh_cookie(response, result["refresh_token"])
-    return ApiResponse.ok(TokenResponse(access_token=result["access_token"]))
+    # 토큰·개인정보를 담은 응답 — 브라우저·중간 캐시가 저장하지 않게 (RFC 6749 §5.1)
+    response.headers["Cache-Control"] = "no-store"
+    return ApiResponse.ok(
+        RefreshTokenResponse(
+            access_token=result["access_token"], user=UserResponse.from_entity(result["user"])
+        )
+    )
 
 
 @router.post(

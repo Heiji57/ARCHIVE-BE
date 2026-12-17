@@ -188,8 +188,8 @@ async def get_todos(
         return ApiResponse.ok([TodoResponse.from_entity(t) for t in todos])
     # Google Calendar 원본 이벤트도 pull-sync 시 todo 로 승격되므로(SyncCalendarEventsUseCase),
     # 더 이상 별도 events 리스트를 반환하지 않는다 — todos 하나로 통합.
-    # calendar_uc 호출(온디맨드 sync 트리거 + last_active_at 갱신)은 todo 조회보다
-    # 먼저 실행해야, 이번 요청에서 새로 승격된 이벤트도 todos 응답에 바로 반영된다.
+    # calendar_uc 는 last_active_at 갱신 + (stale 하면) 백그라운드 sync 요청만 한다 — Google 을
+    # 기다리지 않으므로, Google 에서 막 만든 일정은 워커 sync 가 끝난 뒤의 다음 조회부터 보인다.
     if date_key:
         await calendar_uc.execute(current_user.id, date_key, date_key)
         todos = await by_date_uc.execute(
