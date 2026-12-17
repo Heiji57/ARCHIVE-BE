@@ -396,27 +396,48 @@ class TodoRepository(ITodoRepository):
         )
         return [self._to_entity(m) for m in result.scalars()]
 
+    async def find_owned_ids(self, user_id: str, todo_ids: list[str]) -> set[str]:
+        if not todo_ids:
+            return set()
+        result = await self._session.execute(
+            select(TodoModel.id)
+            .where(TodoModel.user_id == user_id, TodoModel.id.in_(set(todo_ids)))
+            .execution_options(**INCLUDE_DELETED)
+        )
+        return set(result.scalars())
+
     async def create_from_calendar_event(self, todo: Todo) -> Todo | None:
         # save()/_to_model() 은 push 제어 컬럼을 의도적으로 제외하므로, Google 원본
         # 이벤트를 이미-synced 상태의 Todo 로 최초 승격할 때는 이 전용 INSERT 를 쓴다.
-        # ON CONFLICT: uq_todos_user_google_event (partial unique) — 동시 sync race 로
-        # 다른 워커가 먼저 승격한 경우 조용히 skip (None 반환).
+        # ON CONFLICT (대상 없음): uq_todos_user_google_event — 동시 sync race 로 다른 워커가
+        # 먼저 승격한 경우, uq_todos_series_original_date — 그 회차를 이미 고쳐 예외 행이 있는
+        # 경우. 둘 다 조용히 skip (None 반환). 대상을 하나로 정하면 다른 쪽 위반이 에러가 되는데,
+        # 회차는 두 인덱스(gid·회차)를 함께 가져 어느 쪽이든 "이미 있음"이라 일부러 대상을 비운다.
+        rule = todo.recurrence_rule
+        rule_json = json.dumps(_rule_to_dict(rule)) if rule else None
         result = await self._session.execute(
             text(
                 "INSERT INTO todos ("
                 "  id, user_id, title, status, date_key, description,"
                 "  start_time, end_time, timezone, created_at, updated_at, completed_at,"
                 "  calendar_push_status, google_event_id, push_intent, push_retry_count, tags,"
-                "  external_origin"
+                "  external_origin, recurrence_rule, series_id, original_date_key,"
+                "  original_start_time, master_google_event_id"
                 ") VALUES ("
                 "  :id, :user_id, :title, :status, :date_key, :description,"
                 "  :start_time, :end_time, :timezone, :created_at, :updated_at, :completed_at,"
-                "  'synced', :google_event_id, NULL, 0, :tags, :external_origin"
-                ") ON CONFLICT (user_id, google_event_id) WHERE google_event_id IS NOT NULL"
-                "  DO NOTHING"
+                "  'synced', :google_event_id, NULL, 0, :tags, :external_origin,"
+                "  CAST(:recurrence_rule AS jsonb), :series_id, :original_date_key,"
+                "  :original_start_time, :master_google_event_id"
+                ") ON CONFLICT DO NOTHING"
                 f" RETURNING {_TODO_RETURNING}"
             ),
             {
+                "recurrence_rule": rule_json,
+                "series_id": todo.series_id,
+                "original_date_key": todo.original_date_key,
+                "original_start_time": todo.original_start_time,
+                "master_google_event_id": todo.master_google_event_id,
                 "id": todo.id,
                 "user_id": todo.user_id,
                 "title": todo.title,

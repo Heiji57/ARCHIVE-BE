@@ -150,12 +150,20 @@ class ITodoRepository(ABC):
         ...
 
     @abstractmethod
+    async def find_owned_ids(self, user_id: str, todo_ids: list[str]) -> set[str]:
+        """todo_ids 중 이 사용자의 할 일로 있는 id — 휴지통에 있는 것도 포함.
+        캘린더 동기화가 Google 일정의 archiveTodoId 표시가 이 사용자 것인지 볼 때 쓴다."""
+        ...
+
+    @abstractmethod
     async def create_from_calendar_event(self, todo: Todo) -> Todo | None:
         """Google Calendar 원본 이벤트를 Todo 로 최초 승격 — content + push 제어
         컬럼(calendar_push_status/google_event_id 등)을 한 번에 INSERT 한다.
         save()/merge() 는 push 컬럼을 의도적으로 건드리지 않으므로 이 전용 경로가 필요.
-        동일 (user_id, google_event_id) 가 이미 존재하면(동시 sync race) None — DB 의
-        partial unique(uq_todos_user_google_event) + ON CONFLICT DO NOTHING 으로 방어."""
+        반복 원본은 시리즈 base(recurrence_rule), 수정·취소된 회차는 예외 행(series_id·
+        original_date_key·original_start_time·master_google_event_id)으로 넣는다.
+        같은 (user_id, google_event_id) 나 같은 회차(series_id, original_date_key)가 이미
+        있으면(동시 sync race·이미 고친 회차) None — 유니크 인덱스 + ON CONFLICT DO NOTHING."""
         ...
 
     @abstractmethod

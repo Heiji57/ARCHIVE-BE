@@ -28,6 +28,12 @@ class GoogleCalendarConnection(BaseEntity):
     last_active_at: datetime | None = None
     needs_reauth: bool = False
 
+    def is_sync_stale(self, now: datetime, staleness_seconds: int) -> bool:
+        """마지막 동기화가 staleness 보다 오래됐는지(한 번도 안 했으면 True)."""
+        if self.last_synced_at is None:
+            return True
+        return (now - self.last_synced_at).total_seconds() >= staleness_seconds
+
     def is_token_expired(self, now: datetime, skew_seconds: int = 60) -> bool:
         """access_token 만료 여부 (skew 만큼 보수적으로 앞당겨 판정)."""
         return now >= self.token_expires_at - timedelta(seconds=skew_seconds)

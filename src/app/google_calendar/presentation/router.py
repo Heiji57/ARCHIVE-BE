@@ -144,7 +144,10 @@ async def callback(
     # 않고 밀린 push(재연결 시 failed 재개 포함)를 곧바로 처리.
     from app.worker.tasks.sync_calendars import sync_user_calendar_task
 
-    sync_user_calendar_task.apply_async(args=[user_id], queue="calendar")
+    # 요청 세션은 이 응답을 시작한 뒤 커밋한다 — 워커가 먼저 돌아 연결을 못 보면 잠깐 뒤 다시 돈다.
+    sync_user_calendar_task.apply_async(
+        args=[user_id], kwargs={"expect_connection": True}, queue="calendar"
+    )
 
     return HTMLResponse(content=_callback_html("calendar_connected", frontend_origin))
 

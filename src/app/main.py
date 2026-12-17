@@ -53,6 +53,7 @@ from app.shared.infrastructure.container.providers import (
 )
 from app.shared.infrastructure.database import models as _orm_models  # noqa: F401  (FK 대상 등록)
 from app.shared.infrastructure.http.body_limit import BodySizeLimitMiddleware
+from app.shared.infrastructure.http.server_timing import ServerTimingMiddleware
 from app.shared.infrastructure.logger.request_context import (
     REQUEST_ID_HEADER,
     RequestContextMiddleware,
@@ -121,6 +122,8 @@ def create_app() -> FastAPI:
         limits={"/api/v1/auth/me/avatar": (AVATAR_REQUEST_MAX_BYTES, AvatarTooLargeException)},
     )
     app.add_middleware(RequestContextMiddleware)
+    # RequestContext 바깥 — 여기서 만든 500 응답에도 Server-Timing 이 붙는다. CORS 보다는 안쪽.
+    app.add_middleware(ServerTimingMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,

@@ -35,6 +35,15 @@ class UserResponse(BaseModel):
         )
 
 
+class RefreshTokenResponse(TokenResponse):
+    """`POST /auth/token/refresh` — 토큰 + `/auth/me` 와 같은 사용자 객체.
+
+    FE 는 `user` 가 있으면 첫 화면의 `/auth/me` 호출을 건너뛴다.
+    """
+
+    user: UserResponse
+
+
 class UpdateProfileResponse(BaseModel):
     user: UserResponse
 

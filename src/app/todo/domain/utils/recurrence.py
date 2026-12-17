@@ -2,6 +2,7 @@
 
 - generate_slots_from: base event 의 RecurrenceRule 로부터 슬롯 날짜(YYYY-MM-DD) 시퀀스 생성.
 - rule_to_rrule: RecurrenceRule → GCal RRULE 문자열 (generate_slots_from 과 같은 날짜 집합).
+- rrule_to_rule: GCal recurrence → RecurrenceRule (rule_to_rrule 의 역, 옮길 수 없으면 None).
 - make_virtual: 슬롯 날짜 + base 로부터 가상 Todo 인스턴스 생성.
 - build_gcal_instance_id: GCal instance ID 계산 (base_event_id + originalStartTime UTC).
 - compute_instance_start/end: 슬롯에 맞게 base 의 start/end_time 을 보정.
@@ -9,7 +10,9 @@
 from __future__ import annotations
 
 import calendar
-from datetime import date, datetime, timedelta, timezone
+import re
+from collections.abc import Sequence
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from typing import TYPE_CHECKING
 
 from app.shared.domain.utils.id import generate_id
@@ -156,6 +159,102 @@ def rule_to_rrule(rule: RecurrenceRule, series_start: str) -> str:
         # GCal UNTIL 형식: YYYYMMDD (date-only)
         rrule += f";UNTIL={rule.until.replace('-', '')}"
     return rrule
+
+
+_RRULE_UNITS = {"DAILY": "day", "WEEKLY": "week", "MONTHLY": "month", "YEARLY": "year"}
+_MONTH_BYDAY = re.compile(r"([+-]?\d)(MO|TU|WE|TH|FR|SA|SU)")
+
+
+def _parse_until(raw: str, tz: tzinfo | None) -> str | None:
+    """RRULE UNTIL → YYYY-MM-DD(포함). 시각이 붙은 UTC 값은 일정 시간대의 날짜로 바꾼다."""
+    try:
+        if "T" not in raw:
+            return datetime.strptime(raw, "%Y%m%d").date().isoformat()
+        at = datetime.strptime(raw.rstrip("Z"), "%Y%m%dT%H%M%S").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    return (at.astimezone(tz) if tz else at).date().isoformat()
+
+
+def rrule_to_rule(
+    recurrence: Sequence[str], series_start: str, tz: tzinfo | None = None
+) -> RecurrenceRule | None:
+    """Google 반복 원본의 recurrence → RecurrenceRule. rule_to_rrule 의 역.
+
+    ARCHIVE 반복이 Google 과 **같은 날짜 집합**을 만들 수 있을 때만 규칙을 돌려준다 —
+    아니면 None(호출부가 회차를 하나씩 가져온다). 옮길 수 있는 것: FREQ, INTERVAL, UNTIL,
+    주간 BYDAY(요일만), 월간 BYDAY=n번째 요일(시작일 요일, n=1~4 또는 -1).
+    못 옮기는 것: COUNT·BYMONTHDAY·BYMONTH·BYSETPOS 등, EXDATE/RDATE 줄, 날짜 기준 월간
+    반복, 주 시작이 월요일이 아닌 격주 다요일 반복.
+    `tz` 는 시각이 붙은 UNTIL 을 날짜로 바꿀 때 쓰는 일정 시간대.
+    """
+    from app.todo.domain.models.todo import RecurrenceRule
+
+    if len(recurrence) != 1 or not recurrence[0].upper().startswith("RRULE:"):
+        return None
+    parts: dict[str, str] = {}
+    for kv in recurrence[0][len("RRULE:"):].split(";"):
+        if not kv:
+            continue
+        key, sep, value = kv.partition("=")
+        key = key.upper()
+        if not sep or key in parts:
+            return None
+        parts[key] = value.upper()
+
+    unit = _RRULE_UNITS.get(parts.pop("FREQ", ""))
+    if unit is None:
+        return None
+    try:
+        interval = int(parts.pop("INTERVAL", "1"))
+    except ValueError:
+        return None
+    if not 1 <= interval <= 365:
+        return None
+    until: str | None = None
+    if "UNTIL" in parts:
+        until = _parse_until(parts.pop("UNTIL"), tz)
+        if until is None:
+            return None
+    wkst = parts.pop("WKST", None)
+    byday = parts.pop("BYDAY", None)
+    if parts:  # COUNT, BYMONTHDAY, BYSETPOS ...
+        return None
+
+    s_date = date.fromisoformat(series_start)
+    weekdays: tuple[int, ...] | None = None
+    month_week: int | None = None
+    if unit == "week":
+        if byday:
+            days = byday.split(",")
+            if any(d not in _RRULE_WEEKDAYS for d in days):
+                return None
+            weekdays = tuple(sorted({_RRULE_WEEKDAYS.index(d) for d in days}))
+        # ARCHIVE 주 경계는 월요일(WKST=MO). 격주 이상에서 시작 요일 말고 다른 요일이 끼면
+        # 주 시작에 따라 날짜가 달라진다.
+        if (
+            interval > 1
+            and wkst not in (None, "MO")
+            and weekdays not in (None, (s_date.weekday(),))
+        ):
+            return None
+    elif unit == "month":
+        match = _MONTH_BYDAY.fullmatch(byday or "")
+        if match is None:
+            return None
+        n, weekday = int(match.group(1)), _RRULE_WEEKDAYS.index(match.group(2))
+        if weekday != s_date.weekday() or n not in (1, 2, 3, 4, -1):
+            return None
+        month_week = n
+    elif byday is not None:
+        return None
+    return RecurrenceRule(
+        unit=unit,  # type: ignore[arg-type]
+        interval=interval,
+        until=until,
+        weekdays=weekdays,
+        month_week=month_week,
+    )
 
 
 def compute_instance_start(base_start: datetime | None, base_date_key: str, slot_date: str) -> datetime | None:

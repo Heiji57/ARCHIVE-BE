@@ -29,6 +29,9 @@ _AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 _TOKEN_URL = "https://oauth2.googleapis.com/token"
 _USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
 _CALENDAR_EVENTS_URL = "https://www.googleapis.com/calendar/v3/calendars/{calendar_id}/events"
+_CALENDAR_INSTANCES_URL = (
+    "https://www.googleapis.com/calendar/v3/calendars/{calendar_id}/events/{event_id}/instances"
+)
 _PRIMARY_CALENDAR = "primary"
 _PAGE_SIZE = 2500
 _MAX_PAGES = 20
@@ -112,6 +115,13 @@ class RawCalendarEvent:
     # 다른 사람이 만든 초대·공유 일정이나 위임자가 대신 만든 일정 — 제목·설명을 다른 사람이 쓸 수 있어
     # AI 가 신뢰하지 않는다.
     organizer_self: bool | None = None
+    # 반복 원본(master)이면 RRULE/EXDATE/RDATE 줄들. 회차면 None.
+    recurrence: tuple[str, ...] | None = None
+    # 반복의 회차(수정·취소된 예외)면 원본 이벤트 id 와 원래 슬롯 — 원래 시작(시간 일정) 또는
+    # 원래 날짜(종일 일정은 시작 시각이 없어 날짜만).
+    recurring_event_id: str | None = None
+    original_start_at: datetime | None = None
+    original_date_key: str | None = None
 
 
 # 사용자 소유 tag key — ARCHIVE push 이벤트 식별 및 순환 동기화 차단에 사용.
@@ -142,10 +152,23 @@ class CalendarEventsPage:
     next_sync_token: str | None
 
 
+def _parse_original_start(item: dict[str, Any]) -> tuple[datetime | None, str | None]:
+    """회차의 originalStartTime → (원래 시작, 원래 날짜). 회차가 아니면 (None, None)."""
+    original = item.get("originalStartTime") or {}
+    if "date" in original:
+        return None, original["date"]
+    raw = original.get("dateTime")
+    if not raw:
+        return None, None
+    at = datetime.fromisoformat(raw)
+    return at, at.date().isoformat()
+
+
 def _parse_event(item: dict, calendar_id: str) -> RawCalendarEvent | None:
     """Google events.list item → RawCalendarEvent.
 
     cancelled 이벤트는 id/status 만 있을 수 있어 그대로 통과시킨다(use case 가 삭제 처리).
+    반복 원본은 recurrence, 회차는 recurring_event_id + 원래 슬롯을 싣는다.
     date_key 없는 비정상 항목은 None 반환(스킵).
     """
     status = item.get("status", "confirmed")
@@ -155,6 +178,8 @@ def _parse_event(item: dict, calendar_id: str) -> RawCalendarEvent | None:
 
     start = item.get("start") or {}
     end = item.get("end") or {}
+    recurring_event_id = item.get("recurringEventId")
+    original_start_at, original_date_key = _parse_original_start(item)
 
     # cancelled 이벤트는 start/end 가 없을 수 있음 — 삭제 처리용 최소 정보만.
     if status == "cancelled" and not start:
@@ -171,6 +196,9 @@ def _parse_event(item: dict, calendar_id: str) -> RawCalendarEvent | None:
             timezone=None,
             status="cancelled",
             html_link=None,
+            recurring_event_id=recurring_event_id,
+            original_start_at=original_start_at,
+            original_date_key=original_date_key,
         )
 
     all_day = "date" in start
@@ -213,6 +241,10 @@ def _parse_event(item: dict, calendar_id: str) -> RawCalendarEvent | None:
         archive_todo_id=archive_todo_id,
         organizer_self=(item.get("organizer") or {}).get("self") is True
         and (item.get("creator") or {}).get("self") is True,
+        recurrence=tuple(item["recurrence"]) if item.get("recurrence") else None,
+        recurring_event_id=recurring_event_id,
+        original_start_at=original_start_at,
+        original_date_key=original_date_key,
     )
 
 
@@ -325,25 +357,61 @@ class GoogleCalendarApiClient:
     ) -> CalendarEventsPage:
         """primary 캘린더 이벤트 조회. sync_token 있으면 증분, 없으면 [time_min, time_max] 전체.
 
+        반복 일정은 펼치지 않는다(singleEvents 없음) — 처음과 증분이 같은 모양이어야 해서다.
+        반복 원본은 recurrence 와 함께 한 건, 수정·취소된 회차는 예외로 따로 온다
+        (showDeleted=false 여도 취소된 회차는 온다).
         모든 페이지를 순회해 누적하고 마지막 응답의 nextSyncToken 을 반환한다.
         410 GONE(syncToken 만료) → CalendarSyncTokenExpiredError.
         """
+        params: dict[str, str | int] = {"maxResults": _PAGE_SIZE}
+        if sync_token:
+            params["syncToken"] = sync_token
+        else:
+            params["showDeleted"] = "false"
+            if time_min:
+                params["timeMin"] = time_min
+            if time_max:
+                params["timeMax"] = time_max
+        return await self._list_pages(
+            access_token, _CALENDAR_EVENTS_URL.format(calendar_id=calendar_id), params, calendar_id
+        )
+
+    async def list_instances(
+        self,
+        access_token: str,
+        event_id: str,
+        *,
+        time_min: str,
+        time_max: str,
+        calendar_id: str = _PRIMARY_CALENDAR,
+    ) -> list[RawCalendarEvent]:
+        """반복 원본의 [time_min, time_max] 회차 목록 — ARCHIVE 규칙으로 옮길 수 없는 반복용."""
+        params: dict[str, str | int] = {
+            "maxResults": _PAGE_SIZE,
+            "showDeleted": "false",
+            "timeMin": time_min,
+            "timeMax": time_max,
+        }
+        url = _CALENDAR_INSTANCES_URL.format(calendar_id=calendar_id, event_id=event_id)
+        # 원본이 그사이 지워졌으면(404/410) 가져올 회차가 없다 — 동기화 전체를 멈추지 않는다.
+        page = await self._list_pages(access_token, url, params, calendar_id, missing_ok=True)
+        return page.events
+
+    async def _list_pages(
+        self,
+        access_token: str,
+        url: str,
+        base_params: dict[str, str | int],
+        calendar_id: str,
+        *,
+        missing_ok: bool = False,
+    ) -> CalendarEventsPage:
         events: list[RawCalendarEvent] = []
         page_token: str | None = None
         next_sync_token: str | None = None
-        url = _CALENDAR_EVENTS_URL.format(calendar_id=calendar_id)
 
         for _ in range(_MAX_PAGES):
-            params: dict[str, str | int] = {"maxResults": _PAGE_SIZE}
-            if sync_token:
-                params["syncToken"] = sync_token
-            else:
-                params["singleEvents"] = "true"
-                params["showDeleted"] = "false"
-                if time_min:
-                    params["timeMin"] = time_min
-                if time_max:
-                    params["timeMax"] = time_max
+            params = dict(base_params)
             if page_token:
                 params["pageToken"] = page_token
 
@@ -354,6 +422,8 @@ class GoogleCalendarApiClient:
                 params=params,
             )
 
+            if missing_ok and response.status_code in (404, 410):
+                return CalendarEventsPage(events=events, next_sync_token=None)
             if response.status_code == 410:
                 raise CalendarSyncTokenExpiredError()
             if response.status_code == 401:

@@ -403,7 +403,14 @@ def _connection_use_case(api_client):
                 )
             ]
 
-    return GetConnectionStatusUseCase(_OAuth(), _Settings(), api_client)
+    class _NoCache:
+        async def get_login(self, user_id, access_token):
+            return None
+
+        async def set_login(self, user_id, access_token, login, ttl_seconds):
+            return None
+
+    return GetConnectionStatusUseCase(_OAuth(), _Settings(), api_client, _NoCache())
 
 
 async def test_connection_status_token_invalid_is_disconnected():

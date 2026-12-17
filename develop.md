@@ -328,7 +328,8 @@ class TaskStatus(StrEnum):
 > - race condition 방어: `ON CONFLICT (series_id, original_date_key) WHERE series_id IS NOT NULL DO UPDATE`.
 > - `find_by_date_key`/`find_by_date_range` — 베이스 row 제외 필터 적용.
 > - `find_by_full_text` — 베이스 row + CANCELLED 예외 row 제외 (`status != 'cancelled'`).
-> - 반복 유틸리티: `todo/domain/utils/recurrence.py` (`generate_slots_from`, `rule_to_rrule`, `make_virtual`, `build_gcal_instance_id`). `generate_slots_from` 과 `rule_to_rrule` 은 같은 날짜 집합을 만들어야 한다(테스트가 dateutil 로 교차 검증).
+> - 반복 유틸리티: `todo/domain/utils/recurrence.py` (`generate_slots_from`, `rule_to_rrule`, `rrule_to_rule`, `make_virtual`, `build_gcal_instance_id`). `generate_slots_from` 과 `rule_to_rrule` 은 같은 날짜 집합을 만들어야 한다(테스트가 dateutil 로 교차 검증). `rrule_to_rule` 은 그 역(Google 반복 가져오기용) — 같은 날짜 집합을 못 만드는 RRULE 은 None.
+> - Google 반복 가져오기: pull-sync 는 반복을 펼치지 않고(`singleEvents` 없음) 받아, 원본은 base row, 수정·취소 회차는 예외 row(`google_event_id` = Google instance id, `synced`)로 넣는다. 정책은 `src/app/todo/CLAUDE.md` "Google 일정 가져오기".
 
 ### 도메인 예외
 
@@ -1689,6 +1690,7 @@ except B:
 - 추적 키(contextvars 로 모든 줄에 자동 부착): API 는 `RequestContextMiddleware` 가 `request_id`(요청의 `X-Request-ID` 가 안전한 형식이면 재사용, 아니면 생성 — 응답 헤더로도 반환)·`method`·`path`·`client_ip`, 인증 의존성이 `user_id`. 워커는 `AsyncContextTask` 가 `task_id`·`task_name`.
 - 레벨 정책(에러 우선): 5xx 응답은 error + 원인 체인 traceback(`errors/handler.py` `log_error_response`), 401/403/429 는 `security` 채널 warning, 그 외 4xx 는 남기지 않음(요청 로그는 uvicorn access). 처리되지 않은 예외는 미들웨어가 `http.unhandled_exception` error 로 남기고 `500 INTERNAL_ERROR` 봉투로 응답. 워커 태스크 실패는 Celery 의 `celery.app.trace` error 로그(+태스크별 `*.failed` 로그).
 - 민감정보: 토큰·인증코드·OAuth code·메일 본문은 로그/예외 메시지에 넣지 않는다. 이메일 주소 대신 user_id, 수신자는 도메인만.
+- 처리 시간: 모든 응답에 `Server-Timing: app;dur=…[, db;dur=…]` (`shared/infrastructure/http/server_timing.py`). `app` 은 응답 헤더까지, `db` 는 그 사이 SQL 합 — API 엔진을 만들 때 `instrument_engine(engine)` 으로 커서 이벤트를 걸고 요청별 ContextVar 누적기에 더한다(워커 쿼리는 무시). 요청 세션 커밋은 응답 뒤라 포함되지 않는다. 운영 nginx 는 별도로 `/var/log/nginx/access_timing.log` 에 `rt=`(nginx)·`urt=`(uvicorn) 를 남긴다.
 
 ### 외부 연동 예외 번역과 `except Exception` 사용 범위
 
