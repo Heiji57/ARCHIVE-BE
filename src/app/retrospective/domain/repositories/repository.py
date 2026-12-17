@@ -14,6 +14,11 @@ class IJournalEntryRepository(ABC):
     async def save(self, entry: JournalEntry) -> JournalEntry: ...
 
     @abstractmethod
+    async def set_external_origin(self, entry_id: str, user_id: str, origin: str) -> None:
+        """출처(external_origin)가 비어 있을 때만 채운다 — 있는 값을 바꾸거나 지우지 않는다."""
+        ...
+
+    @abstractmethod
     async def find_by_id(self, id: str, user_id: str) -> JournalEntry | None: ...
 
     @abstractmethod

@@ -20,6 +20,9 @@ class JournalEntryModel(Base):
     folder_id: Mapped[str | None] = mapped_column(
         String, ForeignKey("folders.id", ondelete="SET NULL"), nullable=True
     )
+    # 출처 — AI 의 오염된 제안으로 만든 회고만 `ai_tainted`, 그 밖은 NULL(= 사용자가 쓴 글).
+    # repo 의 `_to_model` 에서 빠져 수정(merge)이 건드리지 않고, 쓰기는 `set_external_origin` 뿐.
+    external_origin: Mapped[str | None] = mapped_column(String(16), nullable=True)
     content_tsv: Mapped[str | None] = mapped_column(TSVECTOR, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

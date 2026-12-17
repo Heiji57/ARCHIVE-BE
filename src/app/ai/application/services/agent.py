@@ -37,7 +37,7 @@ from app.shared.domain.utils.id import generate_id
 
 _log = structlog.get_logger(__name__)
 
-MAX_STEPS = 6
+MAX_STEPS = 8
 MAX_PROPOSAL_ITEMS = 20
 MAX_TOOL_ROWS = 200  # 도구 결과 한 번에 싣는 행 수 — 31일치를 통째로 프롬프트에 넣지 않게
 MAX_RANGE_DAYS = 31
@@ -45,6 +45,11 @@ HISTORY_LIMIT = 20
 # 오염된 차례(외부 데이터를 읽음)·예약 실행의 제안 한도 — 주입된 지시가 일정을 크게 흔들지 못하게.
 TAINTED_MAX_ITEMS = 5
 TAINTED_MAX_SHIFT_DAYS = 30
+# 마지막 차례 지시문에 덧붙인다 — 도구가 없다는 걸 모르면 모델이 없는 도구 이름을 지어 부른다.
+_FINAL_STEP_NOTE = (
+    "\nThis is the final step: tools are no longer available. Answer in text now — summarize "
+    "what you found and proposed, and what is left for the user to ask again."
+)
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 # 도구 → 출처(설정 "연결된 도구"). None 은 끌 수 없음.
@@ -53,6 +58,7 @@ _TOOL_SOURCE: dict[str, str | None] = {
     "list_events": "calendar",
     "list_commits": "github",
     "search_retros": "retro",
+    "list_retros": "retro",
     "get_settings": None,
     "propose_todos": "todo",
     "propose_moves": "todo",
@@ -82,8 +88,16 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     ),
     "search_retros": ToolSpec(
         "search_retros",
-        "Full-text search over the user's retrospectives (all types).",
+        "Full-text search over the user's retrospectives (all types) by words in their text. "
+        "Not for checking which dates have a retrospective — use list_retros for that.",
         {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]},
+    ),
+    "list_retros": ToolSpec(
+        "list_retros",
+        "List the user's retrospectives between two dates (inclusive, max 31 days), with "
+        "`days_without_daily`: the dates in the range (up to today) that have no daily "
+        "retrospective yet. Use this to find empty days.",
+        {"type": "object", "properties": {"from": _DATE, "to": _DATE}, "required": ["from", "to"]},
     ),
     "get_settings": ToolSpec(
         "get_settings",
@@ -141,8 +155,11 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     ),
     "propose_retro_draft": ToolSpec(
         "propose_retro_draft",
-        "Propose a daily retrospective draft (markdown) for a date. Created only if the user "
-        "confirms.",
+        "The only tool for creating or filling in a daily retrospective. Proposes a markdown "
+        "draft for ONE date; created only if the user confirms. For several dates, call it once "
+        "per date, all in the same step. Write `text` concretely from the todos, events and "
+        "commits you read for that date — never leave a blank template or empty bullets; if "
+        "there is little to go on, keep it short and say so in your answer.",
         {
             "type": "object",
             "properties": {
@@ -161,20 +178,24 @@ _STEP_TEXT = {
         "list_events": "일정을 확인하고 있어요",
         "list_commits": "커밋을 확인하고 있어요",
         "search_retros": "회고를 찾고 있어요",
+        "list_retros": "회고를 확인하고 있어요",
         "get_settings": "설정을 확인하고 있어요",
         "propose": "제안을 만들고 있어요",
         "fallback": "요청을 정리하지 못했어요. 조금 더 구체적으로 말해 주세요.",
         "proposed": "제안을 만들었어요. 확인하고 적용해 주세요.",
+        "exhausted": "한 번에 처리하기엔 범위가 넓었어요. 기간을 나눠 다시 요청해 주세요.",
     },
     "en": {
         "list_todos": "Checking your todos",
         "list_events": "Checking your schedule",
         "list_commits": "Checking your commits",
         "search_retros": "Searching your retrospectives",
+        "list_retros": "Checking your retrospectives",
         "get_settings": "Checking your settings",
         "propose": "Preparing a proposal",
         "fallback": "I couldn't finish that. Could you be more specific?",
         "proposed": "I prepared a proposal. Please review and apply it.",
+        "exhausted": "That was too much to finish at once. Please split the period and ask again.",
     },
 }
 
@@ -265,7 +286,11 @@ def system_prompt(ctx: AgentContext) -> str:
         f"Today is {ctx.today.isoformat()} ({ctx.today.strftime('%A')}) in {ctx.tz.key}.",
         f"Work hours today: {hours.start}-{hours.end}." if hours else "Today is not a work day.",
         "Rules:",
-        "- You may read data with the list/search/get tools whenever useful.",
+        "- You may read data with the list/search/get tools whenever useful. When several reads "
+        "are independent (e.g. todos, events and commits for the same period), call them "
+        "together in one step.",
+        "- To see which days already have a retrospective, use list_retros (search_retros is "
+        "full-text search and cannot tell that).",
         "- You can NEVER change data yourself. To add or move todos or draft a retrospective, "
         "call a propose_* tool. The user reviews and confirms; do not say it is done.",
         "- After proposing, briefly tell the user what you proposed and that they can apply it.",
@@ -316,11 +341,15 @@ async def run_turn(
     proposal_ids: list[str] = []
     tokens_in = tokens_out = 0
     final = None
+    exhausted = False
 
     for step_no in range(MAX_STEPS):
         # 마지막 차례는 도구 없이 — 반드시 글로 답하게(제안까지 만들고 "못 했어요"로 끝나지 않게).
+        # 도구가 없다는 것을 지시문으로도 알린다 — 모르면 모델이 없는 도구 이름을 지어 부른다.
         last = step_no == MAX_STEPS - 1
-        turn = await chat.generate(system, messages, [] if last else specs)
+        turn = await chat.generate(
+            (system + _FINAL_STEP_NOTE) if last else system, messages, [] if last else specs
+        )
         tokens_in += turn.input_tokens
         tokens_out += turn.output_tokens
         ctx.meter.input_tokens += turn.input_tokens
@@ -328,6 +357,7 @@ async def run_turn(
         if not turn.calls:
             final = (turn.text or "").strip()
             break
+        exhausted = last
         messages.append(ModelMessage(role="model", text=turn.text, calls=turn.calls, raw=turn.raw))
         results: list[ToolResult] = []
         for call in turn.calls:
@@ -350,7 +380,10 @@ async def run_turn(
     else:
         cleaned = False
     if not final:
-        final = texts["proposed"] if proposal_ids else texts["fallback"]
+        if proposal_ids:
+            final = texts["proposed"]
+        else:
+            final = texts["exhausted"] if exhausted else texts["fallback"]
     if ctx.scan.suspicious or ctx.scan.noticed or (cleaned and ctx.restricted):
         log = _log.warning if ctx.scan.suspicious or (cleaned and ctx.restricted) else _log.info
         log(
@@ -401,7 +434,8 @@ async def _execute(
     — 모델이 고쳐 다시 부를 수 있게. 예외로 차례 전체를 깨지 않는다."""
     source = _TOOL_SOURCE.get(call.name, "unknown")
     if source == "unknown":
-        return {"error": f"unknown tool {call.name}"}
+        available = sorted(offered if offered is not None else {s.name for s in ctx.tool_specs()})
+        return {"error": f"unknown tool {call.name}; available tools: {', '.join(available)}"}
     if source is not None and source not in ctx.enabled_sources:
         return {"error": f"tool {call.name} is disabled by the user (AI_TOOL_DISABLED)"}
     if call.name not in (offered if offered is not None else {s.name for s in ctx.tool_specs()}):
@@ -494,6 +528,11 @@ async def _list_commits(ctx: AgentContext, args: dict[str, Any], _: list[str]) -
     )
 
 
+def _retro_source(r: dict[str, Any]) -> str:
+    """회고의 출처 — 오염된 제안으로 만든 회고(`ai_tainted`)는 외부 데이터로 다룬다."""
+    return str(r.get("origin") or "user")
+
+
 async def _search_retros(ctx: AgentContext, args: dict[str, Any], _: list[str]) -> dict[str, Any]:
     q = str(args.get("q") or "").strip()
     if not q:
@@ -503,14 +542,43 @@ async def _search_retros(ctx: AgentContext, args: dict[str, Any], _: list[str]) 
         "note": _UNTRUSTED_NOTE,
         "retros": [
             {
-                **r,
-                "source": "user",
-                "title": clean_field(r.get("title"), "user", ctx.scan, 100),
-                "excerpt": clean_field(r.get("excerpt"), "user", ctx.scan, 1000),
+                "id": r.get("id"),
+                "date": r.get("date"),
+                "type": r.get("type"),
+                "source": (src := _retro_source(r)),
+                "title": clean_field(r.get("title"), src, ctx.scan, 100),
+                "excerpt": clean_field(r.get("excerpt"), src, ctx.scan, 1000),
             }
             for r in retros
         ],
     }
+
+
+async def _list_retros(ctx: AgentContext, args: dict[str, Any], _: list[str]) -> dict[str, Any]:
+    start, end = _range(args)
+    retros = await ctx.retros.list_range(ctx.user_id, start, end)
+    daily = {r["date"] for r in retros if r.get("type") == "daily"}
+    last = min(end, ctx.today)
+    empty = [
+        d.isoformat()
+        for i in range((last - start).days + 1)
+        if (d := start + timedelta(days=i)).isoformat() not in daily
+    ]
+    out = _capped(
+        "retros",
+        [
+            {
+                "id": r["id"],
+                "source": (src := _retro_source(r)),
+                "date": r["date"],
+                "type": r["type"],
+                "title": clean_field(r.get("title"), src, ctx.scan, 100),
+            }
+            for r in retros
+        ],
+    )
+    out["days_without_daily"] = empty
+    return out
 
 
 async def _get_settings(ctx: AgentContext, args: dict[str, Any], _: list[str]) -> dict[str, Any]:
@@ -569,13 +637,18 @@ def _items(ctx: AgentContext, args: dict[str, Any]) -> list[dict[str, Any]]:
         raise _ToolError("'items' must be a list of objects")
     if len(raw) > MAX_PROPOSAL_ITEMS:
         raise _ToolError(f"at most {MAX_PROPOSAL_ITEMS} items per proposal")
-    if ctx.restricted and ctx.proposed_items + len(raw) > TAINTED_MAX_ITEMS:
+    _check_cap(ctx, len(raw))
+    return raw
+
+
+def _check_cap(ctx: AgentContext, adding: int) -> None:
+    """오염된 차례·예약 실행의 제안 항목은 차례 전체 합이 TAINTED_MAX_ITEMS 안이어야 한다."""
+    if ctx.restricted and ctx.proposed_items + adding > TAINTED_MAX_ITEMS:
         raise _ToolError(
             f"at most {TAINTED_MAX_ITEMS} proposal items in total in this conversation turn "
             "(it read data written by others or runs unattended) — ask the user to narrow it, "
             "or to start a new conversation"
         )
-    return raw
 
 
 def _check_shift(ctx: AgentContext, origin: date, target: date) -> None:
@@ -716,17 +789,13 @@ async def _propose_moves(
 async def _propose_retro_draft(
     ctx: AgentContext, args: dict[str, Any], proposal_ids: list[str]
 ) -> dict[str, Any]:
-    if ctx.scan.tainted:
-        # 회고는 사용자 자신의 글로 남고 이후 차례에 신뢰된 데이터로 읽힌다 — 외부 데이터를 읽은(또는
-        # 그런 차례를 기록에 둔) 차례가 쓴 글을 회고로 세탁하지 않게, 초안을 만들지 않는다(답으로만).
-        # 예약 실행은 외부 데이터를 넘기지 않으므로 초안을 만들 수 있다.
-        raise _ToolError(
-            "retrospective drafts are not available in this conversation turn (it read data "
-            "written by others) — answer in text instead; the user can start a new conversation"
-        )
+    # 오염된 차례(외부 데이터를 읽음·물려받음·예약 실행)도 초안을 만들 수 있다. 대신 다른 제안과 같이
+    # 차례 전체 한도 안이고, 제안은 provenance.tainted 라 적용에 사용자 확인이 필요하며, 적용해 만든
+    # 회고는 출처 `ai_tainted` 로 남아 이후 차례가 '내 글' 로 읽지 않는다(세탁 방지).
+    _check_cap(ctx, 1)
     day = _date_arg(args, "date")
     _check_shift(ctx, ctx.today, day)
-    text, _ = clean_output(str(args.get("text") or ""), tainted=False)
+    text, _ = clean_output(str(args.get("text") or ""), tainted=ctx.restricted)
     if not text:
         raise _ToolError("'text' is required")
     item: dict[str, Any] = {
@@ -747,6 +816,7 @@ _HANDLERS = {
     "list_events": _list_events,
     "list_commits": _list_commits,
     "search_retros": _search_retros,
+    "list_retros": _list_retros,
     "get_settings": _get_settings,
     "propose_todos": _propose_todos,
     "propose_moves": _propose_moves,

@@ -321,6 +321,18 @@ class JournalEntryRepository(IJournalEntryRepository):
         )
         return list(result.scalars())
 
+    async def set_external_origin(self, entry_id: str, user_id: str, origin: str) -> None:
+        """출처가 비어 있을 때만 채운다 — 이미 있는 출처를 바꾸거나 지우지 않는다."""
+        await self._session.execute(
+            update(JournalEntryModel)
+            .where(
+                JournalEntryModel.id == entry_id,
+                JournalEntryModel.user_id == user_id,
+                JournalEntryModel.external_origin.is_(None),
+            )
+            .values(external_origin=origin)
+        )
+
     def _to_model(self, entity: JournalEntry) -> JournalEntryModel:
         return JournalEntryModel(
             id=entity.id,
@@ -346,4 +358,5 @@ class JournalEntryRepository(IJournalEntryRepository):
             created_at=model.created_at,
             updated_at=model.updated_at,
             deleted_at=model.deleted_at,
+            external_origin=model.external_origin,
         )
