@@ -62,3 +62,21 @@ class ICommitDayCache(ABC):
     async def invalidate_user(self, user_id: str) -> None:
         """저장소 연결·커밋 읽기 설정이 바뀌면 그 사용자 캐시 전체를 지운다."""
         ...
+
+
+class IConnectionCheckCache(ABC):
+    """GitHub 토큰 검증 결과(`GET /user` 의 login) 캐시 — `GET /github/connection` 이 매번
+    GitHub 를 부르지 않게.
+
+    키는 사용자 + access token 해시다 — 재연결로 토큰이 바뀌면 별도 무효화 없이 다른 키를 쓴다.
+    성공한 검증만 담는다(토큰 거절·GitHub 장애는 담지 않고 다음 요청이 다시 확인).
+    캐시는 부가 수단이다 — 구현체는 저장소 장애·깨진 값을 예외 대신 "없음"으로 응답한다.
+    """
+
+    @abstractmethod
+    async def get_login(self, user_id: str, access_token: str) -> str | None: ...
+
+    @abstractmethod
+    async def set_login(
+        self, user_id: str, access_token: str, login: str, ttl_seconds: int
+    ) -> None: ...

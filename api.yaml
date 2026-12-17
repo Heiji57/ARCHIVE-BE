@@ -26,6 +26,12 @@ info:
     (영숫자·`.`·`_`·`-`, 최대 64자)를 보내면 그 값을 그대로 쓰고, 없거나 형식이 다르면 서버가 생성한다.
     서버 로그의 `request_id` 와 같으므로 문의·버그 리포트에 함께 전달하면 추적할 수 있다.
 
+    ### 서버 처리 시간 (`Server-Timing`)
+    모든 응답에 `Server-Timing: app;dur=<ms>[, db;dur=<ms>]` 헤더가 붙는다 (에러 응답 포함).
+    `app` 은 서버가 요청을 받아 응답 헤더를 내보낼 때까지, `db` 는 그 사이 SQL 실행 시간의 합이다
+    (쿼리가 없으면 생략). 브라우저 Network 탭에서 "네트워크 vs 서버" 시간을 나눠 볼 수 있다.
+    SSE 같은 스트리밍 응답은 연결 수립까지만 잰다. 디버깅용 값이라 클라이언트 로직이 기대해서는 안 된다.
+
     ### v2 (`/api/v2`) — 에러 코드·검증이 v1 과 다른 엔드포인트만
     v1 은 하위호환을 위해 기존 코드를 그대로 유지한다. 요청/응답 본문은 v1 과 동일.
     - **auth**: 아래 `/v2/auth/*` 경로 참고.
@@ -316,6 +322,10 @@ paths:
       description: |
         `refresh_token` Cookie를 사용해 새 access token + 새 refresh token을 발급한다.
         rotation 방식으로 이전 refresh token은 즉시 폐기된다.
+
+        응답 `data.user` 는 `GET /auth/me` 의 `data` 와 같은 사용자 객체다 — FE 는 이 값이 있으면
+        첫 화면의 `/auth/me` 호출을 건너뛸 수 있다(왕복 1회 절약). `data.accessToken` 은 그대로다.
+        토큰·개인정보를 담은 응답이라 `Cache-Control: no-store` 가 붙는다.
       security:
         - RefreshCookie: []
       responses:
@@ -323,11 +333,14 @@ paths:
           description: 재발급 성공
           headers:
             Set-Cookie:
-              description: "회전된 새 `refresh_token` Cookie"
+              description: "회전된 새 `refresh_token` Cookie (동시 refresh grace window 안이면 생략 — 기존 쿠키 유지)"
               schema: { type: string }
+            Cache-Control:
+              description: "`no-store` — 브라우저·중간 캐시에 저장하지 않는다"
+              schema: { type: string, example: no-store }
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/ApiResponseToken" }
+              schema: { $ref: "#/components/schemas/ApiResponseRefreshToken" }
         "401":
           $ref: "#/components/responses/Unauthorized_401"
       x-error-codes:
@@ -849,10 +862,14 @@ paths:
 
         Google Calendar 를 연결한 사용자의 경우, Google 에서 직접 만든 이벤트도
         pull-sync 시 수정 가능한 Todo 로 승격되어(`calendarLinked: true`) 이 목록에
-        함께 포함된다 — 더 이상 별도 `events` 리스트가 없다(과거 `{ todos, events }`
+        함께 포함된다. Google 반복 일정은 ARCHIVE 반복 시리즈(`series_rule`)로 들어오고
+        (ARCHIVE 규칙으로 옮길 수 없는 반복은 회차별 일정으로), 다른 ARCHIVE 환경이 같은
+        Google 계정에 올린 일정도 이 계정에 없으면 가져온다 — 더 이상 별도 `events` 리스트가 없다(과거 `{ todos, events }`
         형태였던 `TodosWithEventsResponse` 는 폐기, `GET /calendar/events` 도 deprecated).
-        마지막 동기화가 stale 하면 이 조회 시점에 Google 과 온디맨드 증분 동기화가
-        일어날 수 있다(약간의 추가 지연).
+        이 조회(`dateKey`/`from`+`to`)는 Google 을 기다리지 않는다 — 마지막 동기화가 stale
+        (기본 120초)하면 증분 동기화를 백그라운드 작업에 맡기고 지금 저장된 값으로 바로 답한다.
+        그래서 Google 에서 막 만든 일정은 그 작업이 끝난 뒤의 **다음 조회**부터 보인다
+        (별도 완료 신호는 없다 — 화면 재조회 시점에 반영).
 
         **뷰 단위 조회 권장**: 일 뷰(`dateKey`), 주 뷰(`from`+7일), 월 뷰(`from`+31일)
         단위로 요청해야 응답 크기가 일정하게 유지된다.
@@ -4171,7 +4188,9 @@ paths:
       description: |
         FE가 GitHub 화면 진입 시 한 번에 상태를 파악할 수 있도록 묶어 반환한다.
 
-        - `connected`: GitHub OAuth 연결 + 토큰 유효성 검증 결과
+        - `connected`: GitHub OAuth 연결 + 토큰 유효성 검증 결과. 성공한 검증은 10분간 캐시한다 —
+          그 사이 GitHub 에서 토큰을 폐기해도 `true` 로 보일 수 있다(커밋 조회·push 가
+          `GITHUB_TOKEN_INVALID` 로 드러낸다). 재연결로 토큰이 바뀌면 바로 다시 검증한다.
         - `login`: GitHub username (connected=true일 때만)
         - `pushTargetRepositoryId`: 회고 push 대상 저장소 id (없으면 null)
         - `hasVerifiedEmails`: verified emails 캐시 보유 여부 — false 면 FE 가 사용자에게
@@ -4687,7 +4706,7 @@ paths:
         이전해야 한다. 하위호환을 위해 당분간 유지.
 
         `from`~`to` 범위의 Google Calendar 이벤트. 미연결 사용자는 빈 배열.
-        stale 시 온디맨드 증분 동기화가 일어날 수 있다.
+        stale 시 증분 동기화를 백그라운드에 맡기고 저장된 값으로 바로 답한다.
       parameters:
         - in: query
           name: from
@@ -5217,6 +5236,23 @@ components:
         - type: object
           properties:
             data: { $ref: "#/components/schemas/TokenResponse" }
+
+    RefreshTokenResponse:
+      allOf:
+        - $ref: "#/components/schemas/TokenResponse"
+        - type: object
+          required: [user]
+          properties:
+            user:
+              $ref: "#/components/schemas/UserResponse"
+              description: "`GET /auth/me` 의 `data` 와 같은 사용자 객체"
+
+    ApiResponseRefreshToken:
+      allOf:
+        - $ref: "#/components/schemas/ApiResponseEmpty"
+        - type: object
+          properties:
+            data: { $ref: "#/components/schemas/RefreshTokenResponse" }
 
     ApiResponseUser:
       allOf:

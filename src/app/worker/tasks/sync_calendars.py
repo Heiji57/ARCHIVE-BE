@@ -55,6 +55,10 @@ _log = structlog.get_logger(__name__)
 CALENDAR_ACTIVE_DAYS = int(os.getenv("CALENDAR_ACTIVE_DAYS", "7"))
 # per-user sync 를 0 ~ 이 초 사이로 분산(정각 버스트 완화). 5분 창 안에 들도록 < 300.
 CALENDAR_SYNC_JITTER_SECONDS = int(os.getenv("CALENDAR_SYNC_JITTER_SECONDS", "240"))
+# 연결 콜백이 맡긴 sync 가 연결 저장(요청 커밋)보다 먼저 돌면 연결이 안 보인다 — 이 간격으로
+# 이 횟수만큼 다시 맡긴다.
+CONNECTION_WAIT_SECONDS = 2
+CONNECTION_WAIT_RETRIES = 3
 
 
 def _user_jitter_seconds(user_id: str) -> int:
@@ -88,8 +92,14 @@ async def sync_all_calendars_task() -> None:
     # 일시 장애는 use case 내부에서 흡수(연결 보존)하므로 task 자동 재시도는 두지 않는다.
     rate_limit="120/m",
 )
-async def sync_user_calendar_task(user_id: str) -> None:
-    """단일 사용자 캘린더 증분 동기화(force=True). 실패는 로깅 후 skip — 격리."""
+async def sync_user_calendar_task(
+    user_id: str, expect_connection: bool = False, attempt: int = 0
+) -> None:
+    """단일 사용자 캘린더 증분 동기화(force=True). 실패는 로깅 후 skip — 격리.
+
+    `expect_connection`: 연결 콜백이 맡긴 첫 sync. 요청 세션은 응답을 시작한 뒤 커밋하므로
+    이 태스크가 먼저 돌면 연결이 아직 안 보인다 — 그때는 잠깐 뒤 다시 맡긴다.
+    """
     settings = get_settings()
     factory = get_worker_session_factory()
     api_client = GoogleCalendarApiClient(settings.google_calendar)
@@ -113,7 +123,18 @@ async def sync_user_calendar_task(user_id: str) -> None:
                     UserSettingsRepository(session),
                 ),
             )
-            await use_case.execute(user_id, force=True)
+            conn = await use_case.execute(user_id, force=True)
+        if conn is None and expect_connection:
+            if attempt < CONNECTION_WAIT_RETRIES:
+                sync_user_calendar_task.apply_async(
+                    args=[user_id],
+                    kwargs={"expect_connection": True, "attempt": attempt + 1},
+                    countdown=CONNECTION_WAIT_SECONDS,
+                    queue="calendar",
+                )
+            else:
+                _log.warning("calendar.sync_user.connection_not_found", user_id=user_id)
+            return
         # 2) ARCHIVE → Google push (pending/failed/stuck 배치 처리). pull-sync 뒤 실행 —
         #    같은 calendar 큐 워커에서 배치 처리해 시간에 민감한 요약/AI 큐와 격리.
         await run_batch_push(factory, api_client, settings.google_calendar, user_id, redis)
