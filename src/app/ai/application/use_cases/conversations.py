@@ -9,7 +9,14 @@ from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from app.ai.application.ports import ChatModelPort, CommitPort, EventSink, RetroPort, TodoPort
+from app.ai.application.ports import (
+    ChatModelPort,
+    CommitPort,
+    EventSink,
+    RetroPort,
+    TodoPort,
+    WorkspacePorts,
+)
 from app.ai.application.services.agent import AgentContext, AgentOutcome, TokenMeter, run_turn
 from app.ai.application.use_cases.usage import AiUsageService
 from app.ai.domain.exceptions.exceptions import AiConversationNotFoundException
@@ -133,6 +140,7 @@ class RunAiTurnUseCase:
         usage: AiUsageService,
         settings_repo: IUserSettingsRepository,
         user_repo: IUserRepository,
+        workspace: WorkspacePorts = WorkspacePorts(),  # noqa: B008  (불변 값)
     ) -> None:
         self._repo = repo
         self._proposals = proposals
@@ -143,6 +151,7 @@ class RunAiTurnUseCase:
         self._usage = usage
         self._settings_repo = settings_repo
         self._user_repo = user_repo
+        self._workspace = workspace
 
     async def execute(
         self,
@@ -175,6 +184,7 @@ class RunAiTurnUseCase:
             retros=self._retros,
             proposals=self._proposals,
             sink=sink,
+            workspace=self._workspace,
             memories=memories or [],
             answer_length=answer_length,
             unattended=unattended,
@@ -213,4 +223,6 @@ def _answer_context(reply_to: str | None, outcome: AgentOutcome) -> dict[str, An
     if outcome.tainted:
         context["tainted"] = True
         context["sources"] = list(outcome.external_sources)
+    if outcome.interview:
+        context["interview"] = outcome.interview
     return context

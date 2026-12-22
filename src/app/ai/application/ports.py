@@ -6,6 +6,7 @@ AI 는 할 일·회고 테이블에 직접 쓰지 않는다 — 쓰기는 할 �
 `ai/infrastructure/adapters/` 가 맡는다.
 """
 
+from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Protocol
 
@@ -66,6 +67,14 @@ class TodoPort(Protocol):
         """휴지통에서 되살린다(휴지통 API 와 같은 후속 작업). 휴지통에 없으면 False."""
         ...
 
+    async def search(self, user_id: str, query: str, limit: int) -> list[TodoSnapshot]:
+        """제목·설명 전문 검색 — 기간을 모를 때."""
+        ...
+
+    async def mark_origin(self, user_id: str, todo_id: str, origin: str) -> None:
+        """출처가 비어 있을 때만 채운다 — 오염된 제안이 글(제목·태그)을 바꾼 할 일."""
+        ...
+
 
 class CommitPort(Protocol):
     async def messages_on(self, user_id: str, day: date) -> list[str]:
@@ -83,21 +92,125 @@ class RetroPort(Protocol):
         ...
 
     async def list_range(self, user_id: str, start: date, end: date) -> list[dict[str, Any]]:
-        """기간(양끝 포함) 안의 회고 [{id, date, type, title, origin}] — 날짜순."""
+        """기간(양끝 포함) 안의 회고 [{id, date, type, title, origin, folder_id}] — 날짜순."""
+        ...
+
+    async def find(self, user_id: str, date_key: str, retro_type: str) -> dict[str, Any] | None:
+        """그날 그 종류의 회고 {id, date, type, title, content, origin} 또는 None."""
+        ...
+
+    async def get_template(self, user_id: str, retro_type: str) -> str:
+        """지금 쓰는 템플릿 본문 — 활성 → 기본 → 앱 표준 순."""
+        ...
+
+    async def update_content(
+        self, user_id: str, entry_id: str, content: str, origin: str | None = None
+    ) -> None:
+        """본문만 바꾼다(PUT /entries/{id} 규칙·후속 작업). origin 은 비어 있을 때만 채운다."""
         ...
 
     async def create_draft(
-        self, user_id: str, date_key: str, content: str, origin: str | None = None
+        self,
+        user_id: str,
+        date_key: str,
+        content: str,
+        origin: str | None = None,
+        retro_type: str = "daily",
     ) -> str:
-        """그날 일간 회고를 만든다(POST /entries 규칙). 새 id. 이미 있으면 그 규칙의 오류.
+        """그날 회고를 만든다(POST /entries 규칙). 새 id. 이미 있으면 그 규칙의 오류.
         origin(`ai_tainted`)을 주면 회고에 출처로 남긴다 — 이후 차례가 '내 글' 로 읽지 않게."""
         ...
 
     async def get(self, user_id: str, entry_id: str) -> dict[str, Any] | None:
-        """{id, content} 또는 없으면 None."""
+        """`find` 와 같은 모양 또는 없으면 None."""
         ...
 
     async def delete(self, user_id: str, entry_id: str) -> None: ...
+
+
+class TagPort(Protocol):
+    async def list_all(self, user_id: str) -> list[dict[str, Any]]:
+        """[{name, count}] — 많이 쓰는 순."""
+        ...
+
+    async def rename(self, user_id: str, name: str, new_name: str) -> None:
+        """PATCH /todos/tags/{name} 규칙 — new_name 이 이미 있으면 합쳐진다."""
+        ...
+
+
+class FolderPort(Protocol):
+    async def list_all(self, user_id: str) -> list[dict[str, Any]]:
+        """[{id, name, parent_id}]"""
+        ...
+
+    async def ensure(self, user_id: str, name: str) -> str:
+        """최상위에 그 이름의 폴더 id — 없으면 만든다."""
+        ...
+
+    async def locate(self, user_id: str, retro_type: str, retro_id: str) -> dict[str, Any] | None:
+        """{title, folder_id} — daily 는 일간 회고, 그 밖은 AI 요약에서 찾는다. 없으면 None."""
+        ...
+
+    async def move(
+        self, user_id: str, retro_type: str, retro_id: str, folder_id: str | None
+    ) -> None:
+        """PATCH /entries/{id}/folder 규칙."""
+        ...
+
+
+class SummaryPort(Protocol):
+    async def list_range(
+        self, user_id: str, summary_type: str | None, start: date, end: date
+    ) -> list[dict[str, Any]]:
+        """기간과 겹치는 완료된 AI 요약 [{id, type, from, to, folder_id, text}] — 최신순."""
+        ...
+
+    async def get(self, user_id: str, summary_id: str) -> dict[str, Any] | None: ...
+
+
+class TopicPort(Protocol):
+    async def list_all(self, user_id: str) -> list[dict[str, Any]]:
+        """[{id, name, description, has_digest}] — 임베딩 매칭(외부 API)은 부르지 않는다."""
+        ...
+
+    async def digest(self, user_id: str, topic_id: str) -> dict[str, Any] | None:
+        """{content, up_to} — 정리한 적 없으면 content None, 주제가 없으면 None."""
+        ...
+
+
+class CalendarPort(Protocol):
+    async def list_all(self, user_id: str) -> list[dict[str, Any]]:
+        """사용자 캘린더 [{id, name, default, push_to_google}]"""
+        ...
+
+
+class NotificationPort(Protocol):
+    async def recent(self, user_id: str, limit: int, unread_only: bool) -> list[dict[str, Any]]:
+        """[{title, message, category, read, at}] — 최신순."""
+        ...
+
+
+class PublishPort(Protocol):
+    async def target(self, user_id: str) -> dict[str, Any] | None:
+        """회고를 보낼 저장소 {repository, private}. 정하지 않았으면 None."""
+        ...
+
+    async def push(self, user_id: str, entry_id: str) -> dict[str, Any]:
+        """회고 하나를 커밋한다(POST /github/retrospectives/push 규칙). {html_url, commit_sha}."""
+        ...
+
+
+@dataclass(frozen=True)
+class WorkspacePorts:
+    """할 일·회고·커밋 밖의 모듈. 없는 포트의 도구는 모델에게 넘기지 않는다."""
+
+    tags: TagPort | None = None
+    folders: FolderPort | None = None
+    summaries: SummaryPort | None = None
+    topics: TopicPort | None = None
+    calendars: CalendarPort | None = None
+    notifications: NotificationPort | None = None
+    publish: PublishPort | None = None
 
 
 class ChatModelPort(Protocol):
@@ -110,5 +223,6 @@ class ChatModelPort(Protocol):
 
 class EventSink(Protocol):
     async def emit(self, event: dict[str, Any]) -> None:
-        """대화 SSE 이벤트 — step(진행 문장) · delta(답 글자) · proposal · done · error."""
+        """대화 SSE 이벤트 — step(진행 문장) · delta(답 글자) · proposal · questions
+        (회고 인터뷰) · done · error."""
         ...
