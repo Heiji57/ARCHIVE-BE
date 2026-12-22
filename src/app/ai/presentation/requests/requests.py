@@ -1,7 +1,7 @@
 import re
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 
 class ApplySuggestionRequest(BaseModel):
@@ -33,6 +33,16 @@ def _not_blank(v: str) -> str:
     return v
 
 
+class RetroInterviewReply(BaseModel):
+    """회고 질문 카드의 대답 — `context.retroInterview`. 답하지 않은 질문은 빼거나 null 로."""
+
+    id: str = Field(min_length=1, max_length=64)
+    answers: dict[
+        Annotated[str, Field(max_length=16)], Annotated[str, Field(max_length=1000)] | int | None
+    ] = Field(default_factory=dict, max_length=10)
+    skip: bool = False
+
+
 class PostMessageRequest(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
 
@@ -42,7 +52,21 @@ class PostMessageRequest(BaseModel):
         return _not_blank(v)
 
     # FE 화면 맥락(선택한 날짜, 보고 있던 할 일 등) — 서버는 저장만 한다(1차).
+    # `retroInterview` 만 읽는다 — 회고 질문의 대답·건너뛰기.
     context: dict[str, Any] | None = None
+
+    @field_validator("context")
+    @classmethod
+    def _context(cls, v: dict[str, Any] | None) -> dict[str, Any] | None:
+        if v is None:
+            return None
+        if v.get("retroInterview") is not None:
+            try:
+                reply = RetroInterviewReply.model_validate(v["retroInterview"])
+            except ValidationError as e:
+                raise ValueError(f"invalid retroInterview: {e.errors()[0]['msg']}") from e
+            v = {**v, "retroInterview": reply.model_dump()}
+        return v
 
 
 class ApplyProposalRequest(BaseModel):

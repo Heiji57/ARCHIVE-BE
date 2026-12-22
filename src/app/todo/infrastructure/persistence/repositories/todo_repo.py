@@ -103,11 +103,13 @@ class TodoRepository(ITodoRepository):
         return self._to_entity(merged)
 
     async def set_external_origin(self, todo_id: str, user_id: str, origin: str) -> None:
-        """출처가 비어 있을 때만 채운다 — 이미 있는 출처를 바꾸거나 지우지 않는다."""
+        """출처가 비어 있을 때만 채운다 — 이미 있는 출처를 바꾸거나 지우지 않는다.
+        예외: google → ai_tainted (오염된 제안으로 고친 내 일정, 신뢰를 낮추는 쪽으로만)."""
         await self._session.execute(
             text(
                 "UPDATE todos SET external_origin=:origin"
-                " WHERE id=:id AND user_id=:user_id AND external_origin IS NULL"
+                " WHERE id=:id AND user_id=:user_id AND (external_origin IS NULL"
+                " OR (external_origin='google' AND CAST(:origin AS text)='ai_tainted'))"
             ),
             {"id": todo_id, "user_id": user_id, "origin": origin},
         )

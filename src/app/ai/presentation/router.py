@@ -246,7 +246,8 @@ async def stream_conversation(
     current_user: UserContext = Depends(get_current_user),
     after: str | None = Query(default=None, max_length=64),
 ) -> EventSourceResponse:
-    """한 차례의 진행 — `step`(진행 문장) · `delta`(답 글자) · `proposal` · `done` · `error`.
+    """한 차례의 진행 — `step`(진행 문장) · `delta`(답 글자) · `proposal` · `questions`(회고 질문)
+    · `done` · `error`.
 
     먼저 구독한 뒤 상태를 본다: 차례가 이미 끝났으면(`_finished_answer`) `done` 을 한 번 보내고
     닫는다(구독 전에 끝난 차례를 놓치지 않게). `after`(보낸 사용자 메시지 id)를 주면 그 메시지

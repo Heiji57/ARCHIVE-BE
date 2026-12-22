@@ -1,19 +1,21 @@
 """AI 제안(5b) — 적용(고른 항목만), 되돌리기, 넘기기.
 
 적용은 요청 트랜잭션 하나에서 한다 — 한 항목이라도 실패하면 전부 롤백된다.
-- add: 새 할 일(POST /todos 규칙) · move: 날짜·시간 바꾸기(PATCH 규칙) · retro_draft: 일간 회고
+- 종류별 방법(`services/appliers/`) — 어떤 것이든 그 모듈의 API 와 같은 규칙·후속 작업을 탄다
 - 적용 전, 제안이 본 값(before)과 지금 값이 다르면 409 AI_PROPOSAL_STALE(그사이 사용자가 고침).
 되돌리기는 적용한 것만 — 만든 할 일은 지우고, 바꾼 할 일은 이전 값으로. 적용 뒤 사용자가
-그 할 일을 또 고쳤으면 그 항목은 건드리지 않고 `skipped` 로 알려 준다.
+또 고쳤으면 그 항목은 건드리지 않고 `skipped` 로 알려 준다. 되돌릴 수 없는 제안(GitHub 로 보내기,
+태그 합치기)은 409 AI_PROPOSAL_STATE_INVALID.
 """
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Any
 
-from app.ai.application.ports import RetroPort, TodoPort
-from app.ai.application.services.agent import proposal_provenance
+from app.ai.application.ports import RetroPort, TodoPort, WorkspacePorts
+from app.ai.application.services.appliers import build_appliers
+from app.ai.application.services.appliers.base import proposal_source
 from app.ai.application.services.learning import LearningService
+from app.ai.application.services.proposal_view import proposal_provenance
 from app.ai.domain.exceptions.exceptions import (
     AiProposalAlreadyAppliedException,
     AiProposalConfirmRequiredException,
@@ -23,27 +25,7 @@ from app.ai.domain.exceptions.exceptions import (
     AiProposalStateInvalidException,
 )
 from app.ai.domain.models.conversation import Proposal
-from app.ai.domain.models.snapshots import TodoSnapshot
 from app.ai.domain.repositories.repository import IProposalRepository
-
-
-def _same_instant(a: Any, b: Any) -> bool:
-    if a is None or b is None:
-        return a is b
-    return datetime.fromisoformat(str(a)) == datetime.fromisoformat(str(b))
-
-
-def _matches(todo: TodoSnapshot, values: dict[str, Any]) -> bool:
-    """values 의 date_key/start_time/end_time 이 지금 할 일과 같은지."""
-    times: dict[str, datetime | None] = {"start_time": todo.start_time, "end_time": todo.end_time}
-    for key, expected in values.items():
-        if key == "date_key" and todo.date_key != expected:
-            return False
-        if key in times:
-            value = times[key]
-            if not _same_instant(value.isoformat() if value else None, expected):
-                return False
-    return True
 
 
 @dataclass(frozen=True)
@@ -59,11 +41,11 @@ class ProposalsUseCase:
         todos: TodoPort,
         retros: RetroPort,
         learning: LearningService,
+        workspace: WorkspacePorts = WorkspacePorts(),  # noqa: B008  (불변 값)
     ) -> None:
         self._repo = repo
-        self._todos = todos
-        self._retros = retros
         self._learning = learning
+        self._appliers = build_appliers(todos, retros, workspace)
 
     async def _get(self, user_id: str, proposal_id: str) -> Proposal:
         proposal = await self._repo.find_by_id(proposal_id, user_id, for_update=True)
@@ -108,56 +90,19 @@ class ProposalsUseCase:
         if not items:
             raise AiProposalItemsInvalidException("No items selected.")
 
-        if proposal.kind == "move":
-            stale = []
-            for item in items:
-                todo = await self._todos.get(user_id, item["todoId"])
-                if todo is None or not _matches(todo, item["before"]):
-                    stale.append({"key": item["key"], "todoId": item["todoId"]})
-            if stale:
-                raise AiProposalStaleException("Todos changed since the proposal.", details=stale)
+        applier = self._appliers[proposal.kind]
+        stale = [
+            {k: i[k] for k in ("key", "todoId", "entryId") if k in i}
+            for i in items
+            if await applier.is_stale(user_id, i)
+        ]
+        if stale:
+            raise AiProposalStaleException("Data changed since the proposal.", details=stale)
 
-        applied: dict[str, Any] = {}
         # 오염된 제안으로 만든 할 일·회고는 출처를 남긴다 — 다음 차례에 '사용자가 쓴 데이터' 로
         # 세탁되지 않게.
         origin = "ai_tainted" if provenance["tainted"] else None
-        for item in items:
-            after = item["after"]
-            if proposal.kind == "add":
-                todo_id = await self._todos.create(
-                    user_id,
-                    item["title"],
-                    after["date_key"],
-                    _dt(after.get("start_time")),
-                    _dt(after.get("end_time")),
-                    after.get("timezone"),
-                    origin=origin,
-                )
-                applied[item["key"]] = {"todo_id": todo_id, "created": True, "after": after}
-            elif proposal.kind == "move":
-                previous = {k: item["before"].get(k) for k in after if k != "timezone"}
-                if "start_time" in after:
-                    current = await self._todos.get(user_id, item["todoId"])
-                    previous["timezone"] = current.timezone if current else None
-                # 출처를 붙여 남긴다 — 제안대로 옮긴 것은 미룸으로 안 세고, 되돌리면 기록을 지운다.
-                result_id = await self._todos.apply_patch(
-                    user_id, item["todoId"], after, source=_source(proposal)
-                )
-                applied[item["key"]] = {
-                    "todo_id": result_id,
-                    "created": False,
-                    "previous": previous,
-                    "after": after,
-                }
-            else:  # retro_draft
-                entry_id = await self._retros.create_draft(
-                    user_id, after["date_key"], after["content"], origin=origin
-                )
-                applied[item["key"]] = {
-                    "entry_id": entry_id,
-                    "created": True,
-                    "content": after["content"],
-                }
+        applied = {i["key"]: await applier.apply(user_id, proposal, i, origin) for i in items}
 
         now = datetime.now(UTC)
         return await self._repo.save(
@@ -168,39 +113,24 @@ class ProposalsUseCase:
         proposal = await self._get(user_id, proposal_id)
         if proposal.status != "applied" or not proposal.applied:
             raise AiProposalStateInvalidException("Proposal is not applied.")
-        titles = {i["key"]: i["title"] for i in proposal.items}
+        if not proposal.undoable:
+            raise AiProposalStateInvalidException("This proposal cannot be undone.")
+        applier = self._appliers[proposal.kind]
         skipped: list[str] = []
         reverted: list[str] = []
-        for key, record in proposal.applied.items():
-            if "entry_id" in record:
-                entry = await self._retros.get(user_id, record["entry_id"])
-                # 적용 뒤 사용자가 고쳤거나 지운 회고는 건드리지 않는다 — 편집을 잃지 않게.
-                if entry is None or entry.get("content") != record.get("content"):
-                    skipped.append(key)
-                else:
-                    await self._retros.delete(user_id, record["entry_id"])
+        # 적용한 순서의 반대로 — 같은 제안 안에서 이어진 변경(태그 a→b, b→c)이 풀리게.
+        for item in reversed(proposal.items):
+            record = proposal.applied.get(item["key"])
+            if record is None:
                 continue
-            todo = await self._todos.get(user_id, record["todo_id"])
-            after = {k: v for k, v in record["after"].items() if k != "timezone"}
-            if (
-                todo is None
-                or not _matches(todo, after)
-                or (record["created"] and todo.title != titles.get(key))
-            ):
-                skipped.append(key)  # 적용 뒤 사용자가 고쳤거나 지웠다 — 건드리지 않는다
-                continue
-            if record["created"]:
-                await self._todos.delete(user_id, record["todo_id"])
-            else:
-                # 되돌림은 행동 학습에 새 옮김·시간 정함으로 세지 않는다(적용을 지우는 것)
-                await self._todos.apply_patch(
-                    user_id, record["todo_id"], record["previous"], observe=False
-                )
+            if not await applier.undo(user_id, item, record):
+                skipped.insert(0, item["key"])
+            elif "todo_id" in record and not record["created"]:
                 reverted.append(record["todo_id"])
         if reverted:
             # 되돌린 항목이 적용 때 남긴 학습 기록(옮김·시간 정함)을 지운다.
             # 건너뛴 항목의 기록은 남긴다.
-            await self._learning.forget_source(user_id, _source(proposal), reverted)
+            await self._learning.forget_source(user_id, proposal_source(proposal), reverted)
         now = datetime.now(UTC)
         saved = await self._repo.save(replace(proposal, status="undone", updated_at=now))
         return UndoResult(saved, skipped)
@@ -212,11 +142,3 @@ class ProposalsUseCase:
         return await self._repo.save(
             replace(proposal, status="dismissed", updated_at=datetime.now(UTC))
         )
-
-
-def _source(proposal: Proposal) -> str:
-    return f"proposal:{proposal.id}"
-
-
-def _dt(value: Any) -> datetime | None:
-    return datetime.fromisoformat(value) if isinstance(value, str) else None

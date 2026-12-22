@@ -40,8 +40,12 @@ from app.ai.infrastructure.persistence.repositories.suggestion_repo import AiUsa
 from app.calendars.infrastructure.persistence.repositories.calendar_repo import CalendarRepository
 from app.retrospective.application.use_cases.create_entry import CreateEntryUseCase
 from app.retrospective.application.use_cases.delete_entry import DeleteEntryUseCase
+from app.retrospective.application.use_cases.upsert_entry import UpsertEntryUseCase
 from app.retrospective.infrastructure.persistence.repositories.journal_entry_repo import (
     JournalEntryRepository,
+)
+from app.retrospective.infrastructure.persistence.repositories.retro_template_repo import (
+    RetroTemplateRepository,
 )
 from app.settings.domain.models.user_settings import UserSettings
 from app.settings.infrastructure.persistence.repositories.user_settings_repo import (
@@ -148,6 +152,9 @@ def _retro_port(s) -> RetroAdapter:
         CreateEntryUseCase(entries, UserSettingsRepository(s)),
         DeleteEntryUseCase(entries),
         _Queue(),  # type: ignore[arg-type]
+        UpsertEntryUseCase(entries, UserSettingsRepository(s)),
+        RetroTemplateRepository(s),
+        UserSettingsRepository(s),
     )
 
 
@@ -185,10 +192,23 @@ _MOVE = ToolCall(
 )
 
 
-async def _turn_with_move(s, model) -> tuple:
+def _draft_call(body: str, day: str = "2026-11-16") -> ToolCall:
+    return ToolCall(
+        "propose_retro_draft",
+        {
+            "summary": "초안이에요",
+            "date": day,
+            "type": "daily",
+            "sections": [{"heading": "오늘 한 일", "body": body}],
+            "skip_quote": "질문 없이",
+        },
+    )
+
+
+async def _turn_with_move(s, model, text="기획서 내일로 옮겨줘") -> tuple:
     conv = await ConversationsUseCase(ConversationRepository(s)).create(_USER)
     msg = await PostMessageUseCase(ConversationRepository(s), _usage(s)).execute(
-        _USER, conv.id, "기획서 내일로 옮겨줘", None
+        _USER, conv.id, text, None
     )
     sink = _Sink()
     uc = RunAiTurnUseCase(
@@ -297,17 +317,14 @@ async def test_undo_skips_items_the_user_changed_after_apply(factory):
 
 
 async def test_retro_draft_apply_and_undo(factory):
-    draft = ToolCall(
-        "propose_retro_draft",
-        {"summary": "초안이에요", "date": "2026-11-16", "text": "오늘은 기획서를 정리했다."},
-    )
+    draft = _draft_call("오늘은 기획서를 정리했다.")
     model = _ScriptedModel([ModelTurn(text=None, calls=(draft,)), ModelTurn(text="ok")])
     async with factory.begin() as s:
-        _, outcome, _, _ = await _turn_with_move(s, model)
+        _, outcome, _, _ = await _turn_with_move(s, model, "질문 없이 회고 써줘")
         applied = await _proposals(s).apply(_USER, outcome.proposal_ids[0], None)
         entry_id = applied.applied["i1"]["entry_id"]
         assert (await JournalEntryRepository(s).find_by_id(entry_id, _USER)).content.startswith(
-            "오늘"
+            "## 오늘 한 일\n\n오늘은 기획서를 정리했다."
         )
         day = date(2026, 11, 16)
         listed = await _retro_port(s).list_range(_USER, day, day)
@@ -488,7 +505,9 @@ async def test_last_step_tool_call_after_a_proposal_keeps_proposed_message():
     from app.ai.application.services.agent import MAX_STEPS
 
     proposals = _ListProposals()
-    draft = ToolCall("propose_retro_draft", {"summary": "s", "date": "2026-11-16", "text": "글"})
+    draft = ToolCall(
+        "propose_todos", {"summary": "s", "items": [{"title": "글", "date": "2026-11-16"}]}
+    )
     loop = ModelTurn(text=None, calls=(ToolCall("get_settings", {}),))
     model = _ScriptedModel(
         [ModelTurn(text=None, calls=(draft,))]
@@ -555,12 +574,10 @@ async def test_list_retros_rejects_too_long_range():
 
 
 async def test_retro_undo_keeps_user_edits(factory):
-    draft = ToolCall(
-        "propose_retro_draft", {"summary": "s", "date": "2026-11-16", "text": "초안 본문"}
-    )
+    draft = _draft_call("초안 본문")
     model = _ScriptedModel([ModelTurn(text=None, calls=(draft,)), ModelTurn(text="ok")])
     async with factory.begin() as s:
-        _, outcome, _, _ = await _turn_with_move(s, model)
+        _, outcome, _, _ = await _turn_with_move(s, model, "질문 없이 회고 써줘")
         applied = await _proposals(s).apply(_USER, outcome.proposal_ids[0], None)
         entry_id = applied.applied["i1"]["entry_id"]
         await s.execute(

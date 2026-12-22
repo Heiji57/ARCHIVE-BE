@@ -29,7 +29,16 @@ from app.topic.domain.repositories.repository import (
     ITodoEmbeddingRepository,
 )
 
-_PATCHABLE = ("date_key", "due_date_key", "status", "start_time", "end_time", "timezone")
+_PATCHABLE = (
+    "title",
+    "tags",
+    "date_key",
+    "due_date_key",
+    "status",
+    "start_time",
+    "end_time",
+    "timezone",
+)
 
 
 def to_snapshot(t: Todo) -> TodoSnapshot:
@@ -45,6 +54,7 @@ def to_snapshot(t: Todo) -> TodoSnapshot:
         tags=tuple(t.tags),
         recurring=t.series_id is not None or is_virtual_id(t.id) or t.is_series_base,
         origin=t.external_origin or "user",
+        google_linked=t.is_calendar_linked,
     )
 
 
@@ -60,6 +70,8 @@ def to_update_command(user_id: str, todo_id: str, patch: dict[str, Any]) -> Upda
     return UpdateTodoCommand(
         id=todo_id,
         user_id=user_id,
+        title=patch.get("title"),
+        tags=patch["tags"] if "tags" in patch else UNSET,
         date_key=patch.get("date_key"),
         status=patch.get("status"),
         due_date_key=patch["due_date_key"] if "due_date_key" in patch else UNSET,
@@ -195,3 +207,10 @@ class TodoAdapter:
         if not restored.todo.is_series_base:
             await self._queue.enqueue("todo", todo_id, user_id)
         return True
+
+    async def search(self, user_id: str, query: str, limit: int) -> list[TodoSnapshot]:
+        todos, _ = await self._repo.find_by_full_text(user_id, query, page=1, size=limit)
+        return [to_snapshot(t) for t in todos]
+
+    async def mark_origin(self, user_id: str, todo_id: str, origin: str) -> None:
+        await self._repo.set_external_origin(todo_id, user_id, origin)
