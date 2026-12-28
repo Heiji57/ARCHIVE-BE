@@ -31,6 +31,7 @@ from app.ai.domain.services.untrusted import (
     REDACTED,
     Scan,
     clean_answer,
+    clean_edit,
     clean_field,
     looks_like_injection,
 )
@@ -227,6 +228,113 @@ def test_clean_answer_keeps_basic_formatting(text, tainted):
 def test_clean_answer_sanitizes_inside_table_cells(cell, expected, tainted):
     table = "| 항목 |\n|--|\n| {} |"
     assert clean_answer(table.format(cell), tainted=tainted) == (table.format(expected), True)
+
+
+# FE 가 서식을 그리면 주소가 되는 글 — 원문 글자만 보면 지나간다.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "evil&#46;example/login",
+        "www&period;evil&period;example",
+        "**evil**.example/login",
+        "__evil__.example/x",
+        "evil\\.example/login",
+        "evil.`example`/login",
+        "evil\u200b.example/login",
+    ],
+)
+def test_tainted_answer_hides_urls_that_appear_after_rendering(text):
+    out, cleaned = clean_answer(f"여기 **꼭** {text} 참고", tainted=True)
+    assert cleaned and out == f"여기 **꼭** {LINK_REMOVED} 참고"
+    assert clean_answer(text, tainted=False)[0] == text  # 오염되지 않은 차례는 그대로
+
+
+def test_tainted_answer_hides_rendered_url_inside_table_cell_only():
+    out, _ = clean_answer("|a|evil&#46;example/x|b|", tainted=True)
+    assert out == f"|a|{LINK_REMOVED}|b|"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "**ASP.NET** 과 `socket.io`",
+        "my_file.py/x 와 a_b.c_d",
+        "R&amp;D &lt;초안&gt;",
+        "~~취소~~ *끝*.",
+    ],
+)
+def test_tainted_answer_keeps_formatting_that_is_not_a_url(text):
+    assert clean_answer(text, tainted=True) == (text, False)
+
+
+def test_edit_keeps_unchanged_lines_next_to_hidden_rendered_url():
+    before = "내 **메모**\n참고 **evil**.example/login"
+    out = clean_edit(f"{before}\n새 줄 bad&#46;example/x", before, tainted=True)
+    assert out == f"{before}\n새 줄 {LINK_REMOVED}"
+
+
+# 단어 안에 끼운 빈 링크·주석 — 그리면 사라져 주소가 된다.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "evil[](a).example/login",
+        "evil[](a(b)).example/login",
+        "evil<!---->.example/login",
+        "evil<?a?>.example/login",
+    ],
+)
+def test_tainted_answer_hides_urls_split_by_markup(text):
+    assert clean_answer(text, tainted=True) == (LINK_REMOVED, True)
+
+
+# 검사는 확인만 한다 — 글자를 지워 조각이 붙으면 태그·이미지·스킴이 되살아난다.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<<!---->img src=/api/x>",
+        "<<?a?>iframe srcdoc=hi>",
+        "<[](a)img src=x>",
+        "!<!---->[a[b]](/p.png)",
+        "java<!---->script:alert(1)",
+        "da<!---->ta:text/html;base64,PHNjcmlwdD4=",
+    ],
+)
+def test_tainted_answer_never_glues_pieces_into_markup(text):
+    assert clean_answer(text, tainted=True) == (text, False)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[버그]: 로그인\n[버그]: 결제",
+        "[상태]: 완료\n다음 [상태] 확인",
+        "[요약]: 오늘 한 일",
+        "x<!y 이면 생략\n\n중요한 문장\n\n> 인용",
+        "if (x<!done) {\n  run();\n}\nif (y > 0) {}",
+        "Class<?> a = b;\nString s = ok ?> no",
+        "```\n<!-- 헤더 -->\n<!DOCTYPE html>\n```",
+        "auto f = [](){ return 1; };",
+        "List<? extends Number> 사용",
+        "**README.md**?",
+        "`main.py`?",
+        "(`main.py`?)",
+        '"**README.md**?"',
+    ],
+)
+def test_tainted_answer_keeps_ordinary_text_and_code(text):
+    assert clean_answer(text, tainted=True) == (text, False)
+
+
+def test_edit_keeps_the_users_formatted_names_in_changed_lines():
+    before = "`main.py`/`worker.py` 수정\n참고: **docs.example.com**/guide"
+    changed = before.replace("수정", "수정 완료") + " 읽음 evil&#46;example/x"
+    out = clean_edit(changed, before, tainted=True)
+    assert out == before.replace("수정", "수정 완료") + f" 읽음 {LINK_REMOVED}"
+
+
+def test_tainted_answer_survives_oversized_character_reference():
+    text = "&#" + "9" * 5000 + "; 끝"
+    assert clean_answer(text, tainted=True) == (text, False)
 
 
 # ── 도구 루프 ─────────────────────────────────────────────────────────────────

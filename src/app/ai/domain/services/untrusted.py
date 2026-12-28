@@ -15,6 +15,7 @@
 정규식은 모두 길이 상한을 두고 입력도 먼저 자른다 — 모델 출력·외부 텍스트가 길어도 느려지지 않게.
 """
 
+import html
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -223,6 +224,43 @@ _URL_RE = re.compile(
 )
 LINK_REMOVED = "[링크 숨김]"
 
+# 렌더링 때 사라지는 강조·코드·이스케이프 기호. `_` 는 단어 안에 있으면 강조가 아니다(my_file).
+_MARKS_RE = re.compile(r"[*`~\\]")
+_UNDERSCORES_RE = re.compile(r"_+")
+# 표 칸 구분과 `clean_edit` 의 자리표시(\ue000N\ue001)는 단어에 넣지 않는다.
+_TOKEN_RE = re.compile(r"[^\s|\ue000\ue001]+")
+# 단어 안에 끼우면 화면에서 사라지는 것(주석, 빈 링크) — 주소 검사에서만 빼고 본다. 글에서 지우면
+# 남은 조각이 붙어 태그·이미지가 되살아난다.
+_HIDDEN_RE = re.compile(
+    r"<!--[^<>]{0,300}-->|<\?[^<>]{0,300}\?>|\[\]\((?:[^()\s]|\([^()\s]{0,300}\)){0,500}\)"
+)
+# 단어 끝의 문장 부호·닫는 괄호·따옴표
+_TRAILING = "?#!.,:;)]\"'"
+# 문자 참조는 7자리까지만 풀린다. 더 긴 것은 글자 그대로 보이고, `html.unescape` 는 예외를 낸다.
+_LONG_CHARREF_RE = re.compile(r"&#[xX]?[0-9a-fA-F]{8,};?")
+
+
+def _rendered(token: str) -> str:
+    """서식을 그린 화면에 보일 모습 — 주소 검사에만 쓴다."""
+    text = html.unescape(_LONG_CHARREF_RE.sub("\ufffd", _HIDDEN_RE.sub("", token)))
+    text = _MARKS_RE.sub("", _strip_invisible(text))
+
+    def underscore(m: re.Match[str]) -> str:
+        before, after = text[max(m.start() - 1, 0) : m.start()], text[m.end() : m.end() + 1]
+        return m.group() if before.isalnum() and after.isalnum() else ""
+
+    return _UNDERSCORES_RE.sub(underscore, text)
+
+
+def _hide_rendered_url(m: re.Match[str]) -> str:
+    return _hide_rendered_url_text(m.group())
+
+
+def _hide_rendered_url_text(token: str) -> str:
+    shown = _rendered(token)
+    # 끝의 물음표·마침표는 문장 부호다 — "**README.md**?" 를 쿼리가 붙은 주소로 보지 않는다.
+    return LINK_REMOVED if shown != token and _URL_RE.search(shown.rstrip(_TRAILING)) else token
+
 
 def clean_output(text: str, tainted: bool, limit: int = MAX_TEXT_CHARS) -> tuple[str, bool]:
     """모델이 쓴 글을 사용자에게 보내거나 저장하기 전에. (정리한 글, 무언가 뺐는지).
@@ -231,6 +269,7 @@ def clean_output(text: str, tainted: bool, limit: int = MAX_TEXT_CHARS) -> tuple
       — 화면이 원격 이미지를 그리면 열기만 해도 주소에 실린 데이터가 밖으로 나간다.
     - 마크다운 링크·자동 링크는 글자만 남긴다(주소를 숨긴 링크 방지).
     - 오염된 차례에서는 맨 URL·도메인도 뺀다 — 초대 일정이 심은 피싱 링크를 옮겨 적지 않게.
+      FE 가 서식을 그리면 주소가 되는 단어(`evil&#46;example/x`, `**evil**.example/x`)도 뺀다.
     """
     original = text.strip()
     out = text[:limit]
@@ -245,6 +284,7 @@ def clean_output(text: str, tainted: bool, limit: int = MAX_TEXT_CHARS) -> tuple
     out = _MD_LINK_RE.sub(r"\1", out)
     if tainted:
         out = _URL_RE.sub(LINK_REMOVED, out)
+        out = _TOKEN_RE.sub(_hide_rendered_url, out)
     out = out.strip()
     return out, out != original
 
@@ -271,6 +311,7 @@ def clean_edit(text: str, before: str, tainted: bool) -> str:
         if line.strip():
             lines.setdefault(_shown(line), line)
     snippets = {_shown(m.group()): m.group() for m in _SNIPPET_RE.finditer(before)}
+    hidden = {t for t in _TOKEN_RE.findall(before) if _hide_rendered_url_text(t) != t}
     held: list[str] = []
 
     def hold(original: str) -> str:
@@ -285,14 +326,17 @@ def clean_edit(text: str, before: str, tainted: bool) -> str:
             whole.add(len(held))
             out.append(hold(original))
         else:
-            out.append(
-                _SNIPPET_RE.sub(
-                    lambda m: hold(snippets[key])
-                    if (key := _shown(m.group())) in snippets
-                    else m.group(),
-                    line,
-                )
+            line = _SNIPPET_RE.sub(
+                lambda m: hold(snippets[key])
+                if (key := _shown(m.group())) in snippets
+                else m.group(),
+                line,
             )
+            if tainted:
+                line = _TOKEN_RE.sub(
+                    lambda m: hold(m.group()) if m.group() in hidden else m.group(), line
+                )
+            out.append(line)
     cleaned, _ = clean_output("\n".join(out), tainted=tainted)
     if whole - {int(n) for n in _HELD_RE.findall(cleaned)}:
         # 닫지 않은 태그가 여러 줄을 삼켰거나 글이 너무 길다.
