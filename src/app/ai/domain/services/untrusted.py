@@ -15,6 +15,7 @@
 정규식은 모두 길이 상한을 두고 입력도 먼저 자른다 — 모델 출력·외부 텍스트가 길어도 느려지지 않게.
 """
 
+import html
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -223,6 +224,57 @@ _URL_RE = re.compile(
 )
 LINK_REMOVED = "[링크 숨김]"
 
+# 렌더링 때 사라지는 강조·코드·이스케이프 기호. `_` 는 단어 안에 있으면 강조가 아니다(my_file).
+_MARKS_RE = re.compile(r"[*`~\\]")
+_UNDERSCORES_RE = re.compile(r"_+")
+# 표 칸 구분과 `clean_edit` 의 자리표시(\ue000N\ue001)는 단어에 넣지 않는다.
+_TOKEN_RE = re.compile(r"[^\s|\ue000\ue001]+")
+_COMMENT_RE = re.compile(r"<!--.{0,300}?-->|<\?.{0,300}?\?>|<![A-Za-z][^<>&|=]{0,300}>", re.S)
+# 문자 참조는 7자리까지만 풀린다. 더 긴 것은 글자 그대로 보이고, `html.unescape` 는 예외를 낸다.
+_LONG_CHARREF_RE = re.compile(r"&#[xX]?[0-9a-fA-F]{8,};?")
+# 글자가 비었거나 주소 부분에 줄바꿈·괄호·제목이 있는 인라인 링크까지. 주소 중간에 공백이 있으면
+# 링크가 아니라 글자로 보이므로 건드리지 않는다.
+_SPLIT_LINK_RE = re.compile(
+    r"\[([^\[\]\n]{0,300})\]\(\s{0,10}"
+    r"(?:<[^<>\n]{0,500}>|(?:[^()\s<>]|\([^()\s]{0,300}\)){0,500})"
+    r"(?:\s{1,10}(?:\"[^\"]{0,300}\"|'[^']{0,300}'|\([^()]{0,300}\)))?\s{0,10}\)"
+)
+# 화면에서 사라지는 참조 정의 — 주소 한 덩어리(+제목)뿐인 줄. "[요약]: 오늘 한 일" 은 정의가 아니다.
+_ANY_REF_DEF_RE = re.compile(
+    r"^[ \t]{0,3}(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]{0,3}){0,4}\[([^\]\n]{1,300})\]:[ \t]*(?:\n[ \t]*)?"
+    r"(?:<[^<>\n]{0,500}>|[^\s<>]{1,500})"
+    r"(?:[ \t\n]{1,10}(?:\"[^\"]{0,300}\"|'[^']{0,300}'|\([^()]{0,300}\)))?[ \t]*$",
+    re.M,
+)
+
+
+def _rendered(token: str) -> str:
+    """서식을 그린 화면에 보일 모습 — 주소 검사에만 쓴다."""
+    text = html.unescape(_LONG_CHARREF_RE.sub("\ufffd", token))
+    text = _MARKS_RE.sub("", _strip_invisible(text))
+
+    def underscore(m: re.Match[str]) -> str:
+        before, after = text[max(m.start() - 1, 0) : m.start()], text[m.end() : m.end() + 1]
+        return m.group() if before.isalnum() and after.isalnum() else ""
+
+    return _UNDERSCORES_RE.sub(underscore, text)
+
+
+def _hide_rendered_url(m: re.Match[str]) -> str:
+    token = m.group()
+    shown = _rendered(token)
+    return LINK_REMOVED if shown != token and _URL_RE.search(shown) else token
+
+
+def _unsplit_links(text: str) -> str:
+    """단어를 쪼개는 링크 문법을 푼다. 참조 정의는 본문에서 그 이름을 쓸 때만 뺀다."""
+    used = text.casefold()
+    text = _ANY_REF_DEF_RE.sub(
+        lambda m: "" if used.count(f"[{m.group(1).casefold()}]") > 1 else m.group(), text
+    )
+    # 주석은 안에 공백이 있을 수 있어 단어로 나누기 전에 뺀다.
+    return _SPLIT_LINK_RE.sub(r"\1", _COMMENT_RE.sub("", text))
+
 
 def clean_output(text: str, tainted: bool, limit: int = MAX_TEXT_CHARS) -> tuple[str, bool]:
     """모델이 쓴 글을 사용자에게 보내거나 저장하기 전에. (정리한 글, 무언가 뺐는지).
@@ -231,6 +283,7 @@ def clean_output(text: str, tainted: bool, limit: int = MAX_TEXT_CHARS) -> tuple
       — 화면이 원격 이미지를 그리면 열기만 해도 주소에 실린 데이터가 밖으로 나간다.
     - 마크다운 링크·자동 링크는 글자만 남긴다(주소를 숨긴 링크 방지).
     - 오염된 차례에서는 맨 URL·도메인도 뺀다 — 초대 일정이 심은 피싱 링크를 옮겨 적지 않게.
+      FE 가 서식을 그리면 주소가 되는 단어(`evil&#46;example/x`, `**evil**.example/x`)도 뺀다.
     """
     original = text.strip()
     out = text[:limit]
@@ -244,7 +297,9 @@ def clean_output(text: str, tainted: bool, limit: int = MAX_TEXT_CHARS) -> tuple
     out = _HTML_TAG_RE.sub("", out)
     out = _MD_LINK_RE.sub(r"\1", out)
     if tainted:
+        out = _unsplit_links(out)
         out = _URL_RE.sub(LINK_REMOVED, out)
+        out = _TOKEN_RE.sub(_hide_rendered_url, out)
     out = out.strip()
     return out, out != original
 

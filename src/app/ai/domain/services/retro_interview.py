@@ -90,7 +90,7 @@ def compose_text(interview: dict[str, Any], lang: str) -> str:
     for n, q in enumerate(interview["questions"], start=1):
         if group != (q["date"], q["type"]):
             group = (q["date"], q["type"])
-            lines += ["", f"**{q['date']} {t[q['type']]}**"]
+            lines += ["", f"**{q['date']} {t[q['type']]}**", ""]
         hint = ""
         if q["kind"] == "scale":
             hint = f" ({t['scale']})"
