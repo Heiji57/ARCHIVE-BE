@@ -332,6 +332,41 @@ def test_edit_keeps_the_users_formatted_names_in_changed_lines():
     assert out == before.replace("수정", "수정 완료") + f" 읽음 {LINK_REMOVED}"
 
 
+# 이름 앞뒤의 문장 부호·괄호·조사가 달라져도 사용자가 써 둔 이름은 남는다.
+@pytest.mark.parametrize(
+    ("before", "line"),
+    [
+        ("`main.py`/`worker.py` 수정", "`main.py`/`worker.py`, 수정 완료"),
+        ("`main.py`/`worker.py` 수정", "(`main.py`/`worker.py`) 수정"),
+        ("`main.py`/`worker.py` 수정", "`main.py`/`worker.py`를 수정"),
+        ("`main.py`/`worker.py` 수정", "(`main.py`/`worker.py`)에서는, 수정"),
+        ("`main.py`/`worker.py`를 수정", "`main.py`/`worker.py`은 수정"),
+        ("`main.py`/`worker.py`를 수정", "`main.py`/`worker.py` 수정함"),
+        ("(**docs.example.com**/guide) 참고", "**docs.example.com**/guide를 참고"),
+    ],
+)
+def test_edit_keeps_names_when_punctuation_or_particles_change(before, line):
+    assert clean_edit(line, before, tainted=True) == line
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "evil&#46;example/x를",
+        "**docs.example.com**/other",
+        "**docs.example.com**/피싱",
+        "**docs.example.com**/guide/피싱",
+        "**docs.example.com**/guide?q=1",
+        "**evil**.**docs.example.com**/guide",
+    ],
+)
+def test_edit_still_hides_new_addresses_next_to_kept_names(token):
+    before = "**docs.example.com**/guide 참고\n**docs.example.com**/안내 참고"
+    out = clean_edit(f"**docs.example.com**/guide를 보고 {token} 확인", before, tainted=True)
+    assert out.startswith("**docs.example.com**/guide를 보고 ")
+    assert LINK_REMOVED in out and token not in out
+
+
 def test_tainted_answer_survives_oversized_character_reference():
     text = "&#" + "9" * 5000 + "; 끝"
     assert clean_answer(text, tainted=True) == (text, False)

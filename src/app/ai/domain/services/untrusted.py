@@ -236,6 +236,9 @@ _HIDDEN_RE = re.compile(
 )
 # 단어 끝의 문장 부호·닫는 괄호·따옴표
 _TRAILING = "?#!.,:;)]\"'"
+_EDGE = _TRAILING + "(["
+# 이름 뒤에 붙은 조사("`main.py`를"). `/`·`=` 뒤의 한글은 주소의 일부라 떼지 않는다.
+_PARTICLE_RE = re.compile(r"(?<=[A-Za-z0-9*`_~)\]\"'])[가-힣]{1,6}$")
 # 문자 참조는 7자리까지만 풀린다. 더 긴 것은 글자 그대로 보이고, `html.unescape` 는 예외를 낸다.
 _LONG_CHARREF_RE = re.compile(r"&#[xX]?[0-9a-fA-F]{8,};?")
 
@@ -260,6 +263,11 @@ def _hide_rendered_url_text(token: str) -> str:
     shown = _rendered(token)
     # 끝의 물음표·마침표는 문장 부호다 — "**README.md**?" 를 쿼리가 붙은 주소로 보지 않는다.
     return LINK_REMOVED if shown != token and _URL_RE.search(shown.rstrip(_TRAILING)) else token
+
+
+def _name_core(token: str) -> str:
+    """앞뒤 문장 부호·괄호와 조사를 뗀 이름 — 고친 글에서 원래 있던 이름을 찾을 때 쓴다."""
+    return _PARTICLE_RE.sub("", token.strip(_EDGE)).strip(_EDGE)
 
 
 def clean_output(text: str, tainted: bool, limit: int = MAX_TEXT_CHARS) -> tuple[str, bool]:
@@ -311,12 +319,22 @@ def clean_edit(text: str, before: str, tainted: bool) -> str:
         if line.strip():
             lines.setdefault(_shown(line), line)
     snippets = {_shown(m.group()): m.group() for m in _SNIPPET_RE.finditer(before)}
-    hidden = {t for t in _TOKEN_RE.findall(before) if _hide_rendered_url_text(t) != t}
+    hidden = {
+        _name_core(t) for t in _TOKEN_RE.findall(before) if _hide_rendered_url_text(t) != t
+    }
     held: list[str] = []
 
     def hold(original: str) -> str:
         held.append(original)
         return f"\ue000{len(held) - 1}\ue001"
+
+    def hold_name(m: re.Match[str]) -> str:
+        token = m.group()
+        core = _name_core(token)
+        if core not in hidden:
+            return token
+        head, _, tail = token.partition(core)
+        return head + hold(core) + tail
 
     out: list[str] = []
     whole: set[int] = set()
@@ -333,9 +351,7 @@ def clean_edit(text: str, before: str, tainted: bool) -> str:
                 line,
             )
             if tainted:
-                line = _TOKEN_RE.sub(
-                    lambda m: hold(m.group()) if m.group() in hidden else m.group(), line
-                )
+                line = _TOKEN_RE.sub(hold_name, line)
             out.append(line)
     cleaned, _ = clean_output("\n".join(out), tainted=tainted)
     if whole - {int(n) for n in _HELD_RE.findall(cleaned)}:
