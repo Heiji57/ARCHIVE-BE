@@ -21,6 +21,7 @@ from app.todo.application.use_cases.get_todos_by_range import GetTodosByRangeUse
 from app.todo.application.use_cases.get_todos_filtered import GetTodosFilteredUseCase
 from app.todo.application.use_cases.trash import TodoTrashUseCase
 from app.todo.domain.models.todo import Todo
+from app.todo.domain.models.value_objects import TaskStatus
 from app.todo.domain.repositories.repository import ITodoRepository
 from app.todo.domain.utils.recurrence import is_virtual_id, make_virtual, parse_virtual_id
 from app.todo.infrastructure.side_effects import after_update, enqueue_delete, enqueue_push
@@ -29,7 +30,16 @@ from app.topic.domain.repositories.repository import (
     ITodoEmbeddingRepository,
 )
 
-_PATCHABLE = ("date_key", "due_date_key", "status", "start_time", "end_time", "timezone")
+_PATCHABLE = (
+    "title",
+    "tags",
+    "date_key",
+    "due_date_key",
+    "status",
+    "start_time",
+    "end_time",
+    "timezone",
+)
 
 
 def to_snapshot(t: Todo) -> TodoSnapshot:
@@ -45,6 +55,7 @@ def to_snapshot(t: Todo) -> TodoSnapshot:
         tags=tuple(t.tags),
         recurring=t.series_id is not None or is_virtual_id(t.id) or t.is_series_base,
         origin=t.external_origin or "user",
+        google_linked=t.is_calendar_linked,
     )
 
 
@@ -60,6 +71,8 @@ def to_update_command(user_id: str, todo_id: str, patch: dict[str, Any]) -> Upda
     return UpdateTodoCommand(
         id=todo_id,
         user_id=user_id,
+        title=patch.get("title"),
+        tags=patch["tags"] if "tags" in patch else UNSET,
         date_key=patch.get("date_key"),
         status=patch.get("status"),
         due_date_key=patch["due_date_key"] if "due_date_key" in patch else UNSET,
@@ -111,13 +124,19 @@ class TodoAdapter:
             if base is None:
                 return None
             # 그 회차를 사용자가 이미 고쳐 둔 예외 row 가 있으면 그 값이 "지금 값"이다.
-            exceptions = await self._repo.find_exceptions_batch(user_id, [base.id], slot, slot)
-            exc = next((e for e in exceptions if e.original_date_key == slot), None)
+            exc = await self._exception(user_id, base.id, slot)
             if exc is not None:
+                # 사용자가 지운 회차는 없는 할 일이다 — 고치면 되살아난다.
+                if exc.status == TaskStatus.CANCELLED:
+                    return None
                 return replace(to_snapshot(exc), id=todo_id)
             return to_snapshot(make_virtual(base, slot))
         todo = await self._repo.find_by_id(todo_id, user_id)
         return to_snapshot(todo) if todo else None
+
+    async def _exception(self, user_id: str, base_id: str, slot: str) -> Todo | None:
+        found = await self._repo.find_exceptions_batch(user_id, [base_id], slot, slot)
+        return next((e for e in found if e.original_date_key == slot), None)
 
     async def apply_patch(
         self,
@@ -127,6 +146,11 @@ class TodoAdapter:
         observe: bool = True,
         source: str | None = None,
     ) -> str:
+        if is_virtual_id(todo_id):
+            # 그사이 사용자가 고친 회차면 그 행을 고친다 — 가상 id 로 고치면 시리즈 값으로 새로
+            # 만들어 덮으므로, 제안에 없는 필드(메모·시간)의 편집이 사라진다.
+            exc = await self._exception(user_id, *parse_virtual_id(todo_id))
+            todo_id = exc.id if exc is not None else todo_id
         result = await self._batch.execute(user_id, [to_update_command(user_id, todo_id, patch)])
         outcome = result.outcomes[0]
         await after_update(
@@ -195,3 +219,10 @@ class TodoAdapter:
         if not restored.todo.is_series_base:
             await self._queue.enqueue("todo", todo_id, user_id)
         return True
+
+    async def search(self, user_id: str, query: str, limit: int) -> list[TodoSnapshot]:
+        todos, _ = await self._repo.find_by_full_text(user_id, query, page=1, size=limit)
+        return [to_snapshot(t) for t in todos]
+
+    async def mark_origin(self, user_id: str, todo_id: str, origin: str) -> None:
+        await self._repo.set_external_origin(todo_id, user_id, origin)

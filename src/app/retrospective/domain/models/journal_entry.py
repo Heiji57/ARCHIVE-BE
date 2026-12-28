@@ -16,7 +16,8 @@ class JournalEntry(BaseEntity):
     # 휴지통에 들어간 시각(읽기 전용 — 쓰기는 repo 의 soft_delete/restore).
     deleted_at: datetime | None = None
     # 출처(읽기 전용 — 쓰기는 repo 의 set_external_origin). None = 사용자가 쓴 글,
-    # `ai_tainted` = AI 의 오염된 제안을 적용해 만든 회고(AI 가 외부 데이터로 다룬다).
+    # `ai_tainted` = AI 의 오염된 제안을 적용해 만든 회고, `ai_commit` = 그중 커밋만 읽고 만든 것
+    # (둘 다 AI 가 외부 데이터로 다룬다).
     external_origin: str | None = None
 
 

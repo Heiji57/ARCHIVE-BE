@@ -27,7 +27,7 @@ class RedisEventSink:
 
 
 class CommitAwareSink:
-    """진행 문장·답 글자는 바로, 제안은 **커밋 뒤** 보낸다.
+    """진행 문장·답 글자는 바로, 제안과 회고 질문은 **커밋 뒤** 보낸다.
 
     제안 행은 차례 트랜잭션 안에서 저장되므로, 먼저 보내면 FE 가 커밋 전에 조회·적용해 404 가
     나거나, 뒤이은 실패로 롤백된 "유령 제안"을 보게 된다.
@@ -38,7 +38,7 @@ class CommitAwareSink:
         self._held: list[dict[str, Any]] = []
 
     async def emit(self, event: dict[str, Any]) -> None:
-        if event.get("type") == "proposal":
+        if event.get("type") in ("proposal", "questions"):
             self._held.append(event)
         else:
             await self._inner.emit(event)

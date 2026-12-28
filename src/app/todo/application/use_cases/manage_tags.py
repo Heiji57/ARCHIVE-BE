@@ -105,6 +105,20 @@ class UpdateTagUseCase:
         )
 
 
+_TAGS_PER_TODO = 10  # 할 일 API 의 상한(presentation/requests) — 넘기면 그 할 일을 고칠 때 422
+
+
+@dataclass(frozen=True)
+class DeletedTag:
+    """지운 태그 — `RestoreTagUseCase` 로 되살리는 데 필요한 것."""
+
+    name: str
+    todo_ids: list[str]
+    saved: bool = False  # 색·순서 행이 있었는지 — 쓰는 할 일이 없어도 목록에 보이던 태그
+    color: str | None = None
+    sort_order: int | None = None
+
+
 class DeleteTagUseCase:
     def __init__(
         self,
@@ -116,7 +130,7 @@ class DeleteTagUseCase:
         self._tag_repo = tag_repo
         self._queue_repo = queue_repo
 
-    async def execute(self, user_id: str, name: str) -> None:
+    async def execute(self, user_id: str, name: str) -> DeletedTag:
         """모든 할 일에서 그 태그를 뺀다. 할 일은 지우지 않는다."""
         tag = await self._tag_repo.find_by_name(user_id, name)
         changed = await self._todo_repo.replace_tag(user_id, name, None)
@@ -124,6 +138,44 @@ class DeleteTagUseCase:
             raise TagNotFoundException()
         await self._tag_repo.delete_by_name(user_id, name)
         await _requeue(self._queue_repo, user_id, changed)
+        return DeletedTag(
+            name=name,
+            todo_ids=changed,
+            saved=tag is not None,
+            color=tag.color if tag else None,
+            sort_order=tag.sort_order if tag else None,
+        )
+
+
+class RestoreTagUseCase:
+    def __init__(
+        self,
+        todo_repo: ITodoRepository,
+        tag_repo: IUserTagRepository,
+        queue_repo: IEmbeddingQueueRepository,
+    ) -> None:
+        self._todo_repo = todo_repo
+        self._tag_repo = tag_repo
+        self._queue_repo = queue_repo
+
+    async def execute(self, user_id: str, deleted: DeletedTag) -> None:
+        """지운 태그를 붙어 있던 할 일에 다시 붙인다(없어졌거나 태그가 꽉 찬 할 일은 건너뜀).
+        그사이 같은 이름의 태그를 새로 만들었으면 그 색·순서를 둔다."""
+        changed = await self._todo_repo.add_tag(
+            user_id, deleted.name, deleted.todo_ids, _TAGS_PER_TODO
+        )
+        await _requeue(self._queue_repo, user_id, changed)
+        if deleted.saved and await self._tag_repo.find_by_name(user_id, deleted.name) is None:
+            await self._tag_repo.save(
+                UserTag(
+                    id=generate_id("tag"),
+                    user_id=user_id,
+                    name=deleted.name,
+                    color=deleted.color,
+                    sort_order=deleted.sort_order,
+                    created_at=datetime.now(UTC),
+                )
+            )
 
 
 class ReorderTagsUseCase:

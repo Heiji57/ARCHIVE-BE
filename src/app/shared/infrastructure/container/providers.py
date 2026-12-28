@@ -234,6 +234,7 @@ from app.todo.application.use_cases.get_todos_by_range import GetTodosByRangeUse
 from app.todo.application.use_cases.get_todos_filtered import GetTodosFilteredUseCase
 from app.todo.application.use_cases.manage_tags import (
     DeleteTagUseCase,
+    RestoreTagUseCase,
     ListTagsUseCase,
     ReorderTagsUseCase,
     UpdateTagUseCase,
@@ -830,6 +831,7 @@ class RequestProvider(Provider):
     list_tags_use_case = provide(ListTagsUseCase)
     update_tag_use_case = provide(UpdateTagUseCase)
     delete_tag_use_case = provide(DeleteTagUseCase)
+    restore_tag_use_case = provide(RestoreTagUseCase)
     reorder_tags_use_case = provide(ReorderTagsUseCase)
 
     @provide
