@@ -195,6 +195,40 @@ def test_clean_answer_removes_images_html_and_tainted_urls():
     assert "https://github.com/me/repo" in out3 and not cleaned3
 
 
+# FE 가 살려 그리는 기본 서식 — 정리 과정에서 바뀌면 화면이 깨진다.
+@pytest.mark.parametrize("tainted", [False, True])
+@pytest.mark.parametrize(
+    "text",
+    [
+        '**"캐시"**를 먼저',
+        "*기울임* 과 `code`",
+        "## 제목",
+        "- 하나\n  - 둘\n    - 셋",
+        "1. 하나\n   - 둘",
+        "> 인용\n> > 겹인용",
+        "```python\ndef f():\n    return 1\n```",
+        "위\n\n---\n\n아래",
+        "| 항목 | 값 |\n|:--|--:|\n| 캐시 | 60 |",
+    ],
+)
+def test_clean_answer_keeps_basic_formatting(text, tainted):
+    assert clean_answer(text, tainted=tainted) == (text, False)
+
+
+@pytest.mark.parametrize("tainted", [False, True])
+@pytest.mark.parametrize(
+    ("cell", "expected"),
+    [
+        ("![x](https://evil.example/p)", ""),
+        ("[글자](https://evil.example/p)", "글자"),
+        ("<img src=https://evil.example/p>", ""),
+    ],
+)
+def test_clean_answer_sanitizes_inside_table_cells(cell, expected, tainted):
+    table = "| 항목 |\n|--|\n| {} |"
+    assert clean_answer(table.format(cell), tainted=tainted) == (table.format(expected), True)
+
+
 # ── 도구 루프 ─────────────────────────────────────────────────────────────────
 
 
