@@ -9,7 +9,10 @@ from app.retrospective.application.use_cases.delete_entry import DeleteEntryUseC
 from app.retrospective.application.use_cases.entry_trash import EntryTrashUseCase
 from app.retrospective.application.use_cases.upsert_entry import UpsertEntryUseCase
 from app.retrospective.domain.constants.retro_template_defaults import DEFAULT_CONTENT
-from app.retrospective.domain.exceptions.exceptions import JournalEntryNotFoundException
+from app.retrospective.domain.exceptions.exceptions import (
+    JournalEntryAlreadyExistsException,
+    JournalEntryNotFoundException,
+)
 from app.retrospective.domain.models.journal_entry import JournalEntry
 from app.retrospective.domain.models.value_objects import RetroType
 from app.retrospective.domain.repositories.repository import (
@@ -139,6 +142,11 @@ class RetroAdapter:
         origin: str | None = None,
         retro_type: str = "daily",
     ) -> str:
+        if retro_type == RetroType.WEEKLY.value and await self._weekly_near(
+            user_id, date.fromisoformat(date_key)
+        ):
+            # 제안한 뒤 같은 주의 다른 날짜로 쓴 주간 회고 — 만들면 한 주에 둘이 된다.
+            raise JournalEntryAlreadyExistsException()
         entry = await self._create.execute(
             CreateEntryCommand(
                 user_id=user_id,

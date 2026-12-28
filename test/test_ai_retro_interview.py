@@ -366,6 +366,10 @@ async def test_adjusting_what_was_just_proposed_does_not_ask_again():
     other = [_msg("user", "내일 일정?"), used("list_todos")]
     assert not await _try_edit([*done, *other, _msg("user", "회고 더 짧게")])
     assert not await _try_edit([_msg("user", "그 회고 더 짧게")])
+    # 회고 쪽 조회를 했어도 다른 제안까지 한 차례면 다른 일이다
+    mixed = replace(used("list_commits"), tool_calls=[
+        {"name": n, "args": {}, "ok": True} for n in ("list_commits", "propose_todos")])
+    assert not await _try_edit([*done, _msg("user", "남은 일 추가해줘"), mixed, _msg("user", "더 짧게")])
     # 되묻기만 한 차례와 고치다 실패한 차례는 아직 그 얘기다
     for turn in (_msg("assistant", "어느 부분이요?"), used("propose_retro_edit", ok=False),
                  used("list_commits")):

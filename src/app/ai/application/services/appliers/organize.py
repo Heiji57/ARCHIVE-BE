@@ -15,9 +15,10 @@ class TagRenameApplier:
 
     async def is_stale(self, user_id: str, item: dict[str, Any]) -> bool:
         counts = await self._counts(user_id)
-        after = item["after"]
+        before, after = item["before"], item["after"]
+        # 카드가 보여 준 할 일 수와 다르면 다시 보게 한다(합치기는 되돌릴 수 없다).
         # 이름만 바꾼다고 보여 줬는데 그사이 같은 이름의 태그가 생겼으면 합쳐져 버린다.
-        return item["before"]["name"] not in counts or (
+        return counts.get(before["name"]) != before["count"] or (
             not after["merge"] and after["name"] in counts
         )
 

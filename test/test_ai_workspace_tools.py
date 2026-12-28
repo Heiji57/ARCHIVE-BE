@@ -45,7 +45,10 @@ from app.retrospective.application.use_cases.list_folders import ListFoldersUseC
 from app.retrospective.application.use_cases.move_entry_to_folder import MoveEntryToFolderUseCase
 from app.retrospective.application.use_cases.request_summary import RequestSummaryUseCase
 from app.retrospective.application.use_cases.upsert_entry import UpsertEntryUseCase
-from app.retrospective.domain.exceptions.exceptions import SummaryRateLimitExceededException
+from app.retrospective.domain.exceptions.exceptions import (
+    JournalEntryAlreadyExistsException,
+    SummaryRateLimitExceededException,
+)
 from app.retrospective.infrastructure.cache.summary_rate_limiter import UsageState
 from app.retrospective.infrastructure.persistence.repositories.folder_repo import FolderRepository
 from app.retrospective.infrastructure.persistence.repositories.journal_entry_repo import (
@@ -453,6 +456,58 @@ async def test_two_tags_into_one_new_name_do_not_undo_into_each_other(w):
     await w.proposals.apply(_U, pid, None)
     assert (await w.proposals.undo(_U, pid)).skipped == ["i1", "i2"]
     assert (await w.todo("t2")).tags == ["새"]
+
+
+async def test_tag_merge_is_stale_when_more_todos_got_the_tag(w):
+    pid = await w.propose("propose_tag_renames", _rename(("집", "일")))
+    await w.s.execute(text("UPDATE todos SET tags='{집}' WHERE id='t1'"))
+    w.s.expire_all()
+    with pytest.raises(AiProposalStaleException):
+        await w.proposals.apply(_U, pid, None)
+
+
+async def _propose_occurrence(w, **patch) -> str:
+    """매일 반복의 12/18 회차(아직 행이 없는 가상 회차)를 고치는 제안."""
+    await w.s.execute(text(
+        "INSERT INTO todos (id, user_id, title, status, date_key, description, tags,"
+        " recurrence_rule, created_at) VALUES ('sb', :u, '운동', 'not-start', :d, '원래 메모', '{}',"
+        " CAST('{\"unit\": \"day\", \"interval\": 1}' AS jsonb), now())"), {"u": _U, "d": _DAY})
+    return await w.propose("propose_updates", {"summary": "s", "items": [
+        {"todo_id": "sb::2026-12-18", **patch}]})
+
+
+async def _edit_occurrence(w, status: str) -> None:
+    await w.s.execute(text(
+        "INSERT INTO todos (id, user_id, title, status, date_key, description, tags, series_id,"
+        " original_date_key, created_at) VALUES ('sx', :u, '운동', :st, '2026-12-18', '내가 쓴 메모',"
+        " '{}', 'sb', '2026-12-18', now())"), {"u": _U, "st": status})
+    w.s.expire_all()
+
+
+async def test_updating_an_occurrence_keeps_what_the_user_edited_meanwhile(w):
+    pid = await _propose_occurrence(w, title="달리기")
+    await _edit_occurrence(w, "not-start")
+    await w.proposals.apply(_U, pid, None)
+    t = await w.todo("sx")
+    assert (t.title, t.description) == ("달리기", "내가 쓴 메모")
+    await w.proposals.undo(_U, pid)
+    t = await w.todo("sx")
+    assert (t.title, t.description) == ("운동", "내가 쓴 메모")
+
+
+async def test_updating_an_occurrence_the_user_deleted_is_stale(w):
+    pid = await _propose_occurrence(w, title="달리기")
+    await _edit_occurrence(w, "cancelled")
+    with pytest.raises(AiProposalStaleException):
+        await w.proposals.apply(_U, pid, None)
+
+
+async def test_weekly_draft_is_refused_when_the_week_got_one_meanwhile(w):
+    await w.s.execute(text(
+        "INSERT INTO journal_entries (id, user_id, title, content, retro_type, date_key,"
+        " created_at) VALUES ('w1', :u, '주간', '글', 'weekly', '2026-12-16', now())"), {"u": _U})
+    with pytest.raises(JournalEntryAlreadyExistsException):
+        await w.retros.create_draft(_U, "2026-12-14", "새 글", retro_type="weekly")
 
 
 async def test_tag_rename_is_stale_when_target_appeared(w):

@@ -143,8 +143,9 @@ def open_rounds(history: list[ChatMessage], date_key: str, retro_type: str) -> i
       대답인지 알 수 없으니, 회고 얘기가 아닌 차례가 한 번이라도 끝나면 닫는다(질문을 무시하고 다른
       일을 한 뒤의 부탁).
     - 제안한 뒤에는 그 회고 얘기가 이어지는 동안("더 짧게") 다시 묻지 않는다. 회고가 아닌 일을
-      한 차례(다른 도구만 씀)가 끝나면 닫힌다 — 되묻거나 고마워하는 말뿐인 차례는 넘어간다. 글로 건너뛰고 받은 제안도 같다. 예약 실행처럼 묻지도 건너뛰지도 않은
-      제안은 열지 않는다.
+      한 차례(다른 도구만 썼거나, 회고 작성·수정이 아닌 제안을 했음)가 끝나면 닫힌다 — 되묻거나
+      고마워하는 말뿐인 차례는 넘어간다. 글로 건너뛰고 받은 제안도 같다. 예약 실행처럼 묻지도
+      건너뛰지도 않은 제안은 열지 않는다.
     """
     rounds = 0
     interview_id: Any = None
@@ -164,7 +165,8 @@ def open_rounds(history: list[ChatMessage], date_key: str, retro_type: str) -> i
             proposed = True
         elif proposed:
             used = {call.get("name") for call in m.tool_calls}
-            if used and not used & _RETRO_TOOLS:
+            other = any(str(name).startswith("propose_") for name in used - _RETRO_TOOLS)
+            if other or (used and not used & _RETRO_TOOLS):
                 rounds = 0
         elif not (
             answered or found is not None or _proposed(m) or (m.context or {}).get("error")
