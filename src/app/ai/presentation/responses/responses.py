@@ -3,11 +3,12 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from app.ai.application.services.agent import proposal_provenance
+from app.ai.application.services.proposal_view import proposal_provenance
 from app.ai.domain.models.ai_settings import AiMemory, AiSchedule, AiSettings
 from app.ai.domain.models.conversation import ChatMessage, Conversation, Proposal
 from app.ai.domain.models.learning import LearningMetrics
 from app.ai.domain.models.suggestion import AiUsageReport, Suggestion
+from app.ai.domain.services.retro_interview import interview_of, reply_of
 
 
 class SuggestionActionResponse(BaseModel):
@@ -133,6 +134,12 @@ class MessageResponse(BaseModel):
     role: str
     content: str
     tool_calls: list[dict[str, Any]] = Field(serialization_alias="toolCalls")
+    # 답(assistant)이 회고 질문이면 {id, round, retros, questions} — 화면은 content 대신 카드로.
+    interview: dict[str, Any] | None = None
+    # 사용자 메시지가 카드로 보낸 대답이면 {id, answers, skip}
+    retro_interview: dict[str, Any] | None = Field(
+        default=None, serialization_alias="retroInterview"
+    )
     created_at: datetime = Field(serialization_alias="createdAt")
 
     model_config = {"populate_by_name": True}
@@ -144,6 +151,8 @@ class MessageResponse(BaseModel):
             role=m.role,
             content=m.content,
             tool_calls=m.tool_calls,
+            interview=interview_of(m),
+            retro_interview=reply_of(m),
             created_at=m.created_at,
         )
 
@@ -157,6 +166,8 @@ class ProposalResponse(BaseModel):
     items: list[dict[str, Any]]
     status: str
     applied: dict[str, Any] | None = None
+    # false 면 되돌리기 버튼을 두지 않는다(GitHub 로 보낸 회고, 합친 태그)
+    undoable: bool
     conversation_id: str | None = Field(default=None, serialization_alias="conversationId")
     # {tainted, sources, flagged, unattended} — 다른 사람이 쓴 데이터를 읽은 뒤 만든 제안이면
     # tainted=true. 화면은 경고를 띄우고 항목을 하나씩 확인하게 한다.
@@ -173,6 +184,7 @@ class ProposalResponse(BaseModel):
             items=p.items,
             status=p.status,
             applied=p.applied,
+            undoable=p.undoable,
             conversation_id=p.conversation_id,
             provenance=proposal_provenance(p),
         )

@@ -1,7 +1,20 @@
 from dishka import Provider, Scope, provide
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.ai.application.ports import ChatModelPort, CommitPort, RetroPort, TodoPort
+from app.ai.application.ports import (
+    CalendarPort,
+    ChatModelPort,
+    CommitPort,
+    FolderPort,
+    NotificationPort,
+    PublishPort,
+    RetroPort,
+    SummaryPort,
+    TagPort,
+    TodoPort,
+    TopicPort,
+    WorkspacePorts,
+)
 from app.ai.application.services.learning import LearningService
 from app.ai.application.use_cases.ai_settings import AiSettingsUseCase
 from app.ai.application.use_cases.conversations import (
@@ -28,10 +41,17 @@ from app.ai.domain.repositories.repository import (
     IProposalRepository,
     ISuggestionRepository,
 )
+from app.ai.infrastructure.adapters.calendar_adapter import CalendarAdapter
 from app.ai.infrastructure.adapters.commit_adapter import CommitAdapter
+from app.ai.infrastructure.adapters.folder_adapter import FolderAdapter
+from app.ai.infrastructure.adapters.notification_adapter import NotificationAdapter
+from app.ai.infrastructure.adapters.publish_adapter import PublishAdapter
 from app.ai.infrastructure.adapters.retro_adapter import RetroAdapter
+from app.ai.infrastructure.adapters.summary_adapter import SummaryAdapter
+from app.ai.infrastructure.adapters.tag_adapter import TagAdapter
 from app.ai.infrastructure.adapters.todo_adapter import TodoAdapter
 from app.ai.infrastructure.adapters.todo_observer import LearningTodoObserver
+from app.ai.infrastructure.adapters.topic_adapter import TopicAdapter
 from app.ai.infrastructure.llm.gemini_chat import GeminiChatModel
 from app.ai.infrastructure.persistence.repositories.ai_settings_repo import (
     AiRetentionRepository,
@@ -94,6 +114,34 @@ class AiProvider(Provider):
     todo_port = provide(TodoAdapter, provides=TodoPort)
     commit_port = provide(CommitAdapter, provides=CommitPort)
     retro_port = provide(RetroAdapter, provides=RetroPort)
+    tag_port = provide(TagAdapter, provides=TagPort)
+    folder_port = provide(FolderAdapter, provides=FolderPort)
+    summary_port = provide(SummaryAdapter, provides=SummaryPort)
+    topic_port = provide(TopicAdapter, provides=TopicPort)
+    calendar_port = provide(CalendarAdapter, provides=CalendarPort)
+    notification_port = provide(NotificationAdapter, provides=NotificationPort)
+    publish_port = provide(PublishAdapter, provides=PublishPort)
+
+    @provide
+    def workspace(
+        self,
+        tags: TagPort,
+        folders: FolderPort,
+        summaries: SummaryPort,
+        topics: TopicPort,
+        calendars: CalendarPort,
+        notifications: NotificationPort,
+        publish: PublishPort,
+    ) -> WorkspacePorts:
+        return WorkspacePorts(
+            tags=tags,
+            folders=folders,
+            summaries=summaries,
+            topics=topics,
+            calendars=calendars,
+            notifications=notifications,
+            publish=publish,
+        )
 
     @provide(scope=Scope.APP)
     def chat_model(self, config: AppConfig) -> ChatModelPort:

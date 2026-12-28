@@ -103,11 +103,13 @@ class TodoRepository(ITodoRepository):
         return self._to_entity(merged)
 
     async def set_external_origin(self, todo_id: str, user_id: str, origin: str) -> None:
-        """출처가 비어 있을 때만 채운다 — 이미 있는 출처를 바꾸거나 지우지 않는다."""
+        """출처가 비어 있을 때만 채운다 — 이미 있는 출처를 바꾸거나 지우지 않는다.
+        예외: google → ai_tainted (오염된 제안으로 고친 내 일정, 신뢰를 낮추는 쪽으로만)."""
         await self._session.execute(
             text(
                 "UPDATE todos SET external_origin=:origin"
-                " WHERE id=:id AND user_id=:user_id AND external_origin IS NULL"
+                " WHERE id=:id AND user_id=:user_id AND (external_origin IS NULL"
+                " OR (external_origin='google' AND CAST(:origin AS text)='ai_tainted'))"
             ),
             {"id": todo_id, "user_id": user_id, "origin": origin},
         )
@@ -1034,6 +1036,25 @@ class TodoRepository(ITodoRepository):
             )
             changed.append(todo_id)
         return changed
+
+    async def add_tag(
+        self, user_id: str, name: str, todo_ids: list[str], max_tags: int
+    ) -> list[str]:
+        if not todo_ids:
+            return []
+        result = await self._session.execute(
+            update(TodoModel)
+            .where(
+                TodoModel.user_id == user_id,
+                TodoModel.id.in_(todo_ids),
+                ~TodoModel.tags.contains([name]),
+                func.cardinality(TodoModel.tags) < max_tags,
+            )
+            .values(tags=func.array_append(TodoModel.tags, name))
+            .returning(TodoModel.id)
+            .execution_options(synchronize_session=False, **INCLUDE_DELETED)
+        )
+        return list(result.scalars().all())
 
     async def search_tags(self, user_id: str, query: str, limit: int) -> list[str]:
         tsquery = _prefix_tsquery(query)
