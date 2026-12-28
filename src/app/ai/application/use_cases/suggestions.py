@@ -8,7 +8,7 @@
 확률)·빈 칸 시각과 길이·버튼 순서를 정한다(`LearningService`, `suggestion_ranker`).
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from typing import Any, Literal
@@ -99,12 +99,21 @@ class GetSuggestionsUseCase:
         self._svc = svc
 
     async def execute(
-        self, user_id: str, day: date, now: datetime | None = None
+        self,
+        user_id: str,
+        day: date,
+        now: datetime | None = None,
+        show: Callable[[list[SuggestionCandidate]], SuggestionCandidate | None] | None = None,
     ) -> list[Suggestion]:
+        """`show` 를 주면(메신저) 후보 중 그것이 고른 하나만 저장·기록한다 — 사용자에게 안 보인
+        후보가 '무시' 로 학습되지 않게. 이때는 커밋을 조회하지 않고(commit_match 를 쓰지 않음, 버튼
+        응답 시간 안에 끝나게) 숨김 표시도 남기지 않는다. 없으면(앱) 지금까지와 같다."""
         settings, tz = await self._svc.context(user_id)
         now = (now or datetime.now(UTC)).astimezone(tz)
         model = await self._svc.learning.model(user_id, now)
-        candidates = await self._candidates(user_id, day, now, settings, tz, model)
+        candidates = await self._candidates(
+            user_id, day, now, settings, tz, model, include_commits=show is None
+        )
         ranked = model is not None and model.can_rank
         hidden_by_rank: set[tuple[str, str]] = set()
         if model is not None:
@@ -119,6 +128,16 @@ class GetSuggestionsUseCase:
             (s.kind, s.todo_id): s
             for s in await self._svc.repo.list_for_date(user_id, day.isoformat())
         }
+        if show is not None:
+            open_ = [
+                c
+                for c in candidates
+                if (prev := existing.get((c.kind, c.todo_id))) is None or prev.status == "shown"
+            ]
+            picked = show(open_)
+            candidates = [picked] if picked is not None else []
+            hidden_by_rank = set()
+
         shown: list[Suggestion] = []
         for c in candidates:
             prev = existing.get((c.kind, c.todo_id))
@@ -191,6 +210,7 @@ class GetSuggestionsUseCase:
         settings: UserSettings,
         tz: ZoneInfo,
         model: BehaviorModel | None,
+        include_commits: bool = True,
     ) -> list[SuggestionCandidate]:
         t = texts(settings.locale)
         todos = await self._svc.todos.list_on(user_id, day.isoformat())
@@ -216,7 +236,7 @@ class GetSuggestionsUseCase:
                 model=model,
             )
 
-        messages = await self._svc.commits.messages_on(user_id, day)
+        messages = await self._svc.commits.messages_on(user_id, day) if include_commits else []
         if messages:
             out += commit_match_suggestions(todos, messages, t)
         # 같은 할 일에 여러 종류가 겹치면 앞 종류(지난 마감 > 빈 칸 > 커밋)만 남긴다.

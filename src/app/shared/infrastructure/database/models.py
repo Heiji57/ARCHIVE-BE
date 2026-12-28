@@ -12,6 +12,7 @@ import app.ai.infrastructure.persistence.models.learning_model  # noqa: F401
 import app.ai.infrastructure.persistence.models.suggestion_model  # noqa: F401
 import app.auth.infrastructure.persistence.models.oauth_connection_model  # noqa: F401
 import app.calendars.infrastructure.persistence.models.calendar_model  # noqa: F401
+import app.chat.infrastructure.persistence.models.chat_model  # noqa: F401
 import app.data.infrastructure.persistence.models.export_model  # noqa: F401
 import app.github.infrastructure.persistence.models.github_repository_model  # noqa: F401
 import app.github.infrastructure.persistence.models.retrospective_push_model  # noqa: F401

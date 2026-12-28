@@ -75,6 +75,8 @@ tags:
     description: 주제(Topic) 기반 자동 정리 문서 (비동기 + SSE)
   - name: calendars
     description: 사용자 캘린더(개인·팀·스터디) — Google 연동(`calendar`)과 별개
+  - name: chat
+    description: 메신저(Discord) 알림 — 연결·설정·지금 받기, Discord interactions 수신
   - name: ai
     description: AI 비서 — 추천(규칙 기반)·대화와 제안·설정·예약·사용량. AI 는 제안만 하고 사용자가 눌러야 바뀐다.
 
@@ -86,7 +88,7 @@ x-tagGroups:
   - name: Productivity
     tags: [todos, calendars, notifications, ai]
   - name: Integrations
-    tags: [github, calendar]
+    tags: [github, calendar, chat]
 
 security:
   - BearerAuth: []
@@ -3569,6 +3571,9 @@ paths:
           - `summaryType`: `weekly` | `monthly` | `annual`
           - `summaryStatus`: `completed` | `failed`
           - `periodStart`, `periodEnd`: 요약 기간 (ISO date, 실패 시 일부 생략 가능)
+        - **`resource=="changed"` 이벤트**: Discord 버튼으로 할 일·회고를 바꾼 뒤(커밋 후) 보낸다.
+          `{ "resource": "changed", "dateKeys": [...], "todoIds": [...], "entryIds": [...] }` —
+          `id` 가 없고 DB 에 저장하지 않는다. FE 는 해당 할 일·회고를 다시 읽는다.
         - **`resource=="todo"` 이벤트**: Celery worker가 todo의 Google Calendar
           push/연동해제 완료 시 전송하는 ephemeral 이벤트. **DB에 저장되지 않으며**
           FE가 알림 패널에 쌓지 않고 todo 상태 갱신에만 사용한다. 추가 필드:
@@ -4769,6 +4774,172 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized_401"
 
+  # ════════════════════════════════════════════════════════════════════════════
+  # CHAT (메신저 알림)
+  # ════════════════════════════════════════════════════════════════════════════
+
+  /chat/connections:
+    get:
+      tags: [chat]
+      summary: 메신저 연결 상태 (discord, slack 순으로 항상 둘 다)
+      responses:
+        "200":
+          description: 조회 성공
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiResponseChatConnectionList" }
+        "401":
+          $ref: "#/components/responses/Unauthorized_401"
+
+  /chat/{provider}/connect/init:
+    post:
+      tags: [chat]
+      summary: 메신저 연결 시작
+      description: |
+        `authorizeUrl` 을 popup 으로 연다. 동의 후 `/chat/{provider}/callback` 의 HTML 이 `frontend_url`
+        origin 으로만 `{ type: "chat_connected", provider }` 또는
+        `{ type: "chat_error", provider, error }` 를 postMessage 한다.
+        연결 직후 인사 DM 을 보낸다 — 못 보내면 `status: blocked`.
+      x-error-codes: [CHAT_PROVIDER_UNAVAILABLE]
+      parameters:
+        - $ref: "#/components/parameters/ChatProviderParam"
+      responses:
+        "200":
+          description: authorize URL 발급
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiResponseChatAuthorizeUrl" }
+        "401":
+          $ref: "#/components/responses/Unauthorized_401"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable_503"
+
+  /chat/{provider}/callback:
+    get:
+      tags: [chat]
+      summary: OAuth callback (팝업 HTML)
+      description: |
+        인증 없음 — 한 번만 쓰는 `state`(10분)로 사용자를 확인한다. 성공 200, 실패 400 이며 둘 다 HTML.
+        실패 코드는 postMessage 의 `error`: `CHAT_OAUTH_FAILED`, `CHAT_ACCOUNT_ALREADY_LINKED`,
+        `CHAT_PROVIDER_UNAVAILABLE`, `INTERNAL_ERROR`. Discord 토큰은 저장하지 않는다.
+      x-error-codes: [CHAT_OAUTH_FAILED, CHAT_ACCOUNT_ALREADY_LINKED, CHAT_PROVIDER_UNAVAILABLE]
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/ChatProviderParam"
+        - { in: query, name: code, schema: { type: string } }
+        - { in: query, name: state, schema: { type: string } }
+      responses:
+        "200":
+          description: 연결 성공 팝업
+          content:
+            text/html:
+              schema: { type: string }
+        "400":
+          description: 연결 실패 팝업
+          content:
+            text/html:
+              schema: { type: string }
+
+  /chat/{provider}:
+    patch:
+      tags: [chat]
+      summary: 메신저 알림 설정 (보낸 필드만 바꿈)
+      x-error-codes: [CHAT_PROVIDER_UNAVAILABLE, CHAT_NOT_CONNECTED]
+      parameters:
+        - $ref: "#/components/parameters/ChatProviderParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateChatConnectionRequest" }
+      responses:
+        "200":
+          description: 바뀐 연결
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiResponseChatConnection" }
+        "401":
+          $ref: "#/components/responses/Unauthorized_401"
+        "404":
+          $ref: "#/components/responses/NotFound_404"
+        "422":
+          $ref: "#/components/responses/ValidationError_422"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable_503"
+    delete:
+      tags: [chat]
+      summary: 메신저 연결 해제 (연결·보낸 메시지 기록 삭제)
+      x-error-codes: [CHAT_NOT_CONNECTED]
+      parameters:
+        - $ref: "#/components/parameters/ChatProviderParam"
+      responses:
+        "200":
+          description: 해제 성공
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiResponseEmpty" }
+        "401":
+          $ref: "#/components/responses/Unauthorized_401"
+        "404":
+          $ref: "#/components/responses/NotFound_404"
+
+  /chat/{provider}/send-now:
+    post:
+      tags: [chat]
+      summary: 회고 알림 지금 받아 보기
+      description: |
+        회고를 이미 썼어도 보낸다. 그날 정기 알림은 그대로다. 1분에 한 번, 24시간에 5번.
+        짧은 안내 DM 을 먼저 보내고(막혀 있으면 409), 본 메시지는 작업이 뒤에 보낸다. AI 사용량 1회.
+      x-error-codes:
+        - CHAT_PROVIDER_UNAVAILABLE
+        - CHAT_NOT_CONNECTED
+        - CHAT_DELIVERY_BLOCKED
+        - CHAT_SEND_RATE_LIMITED
+      parameters:
+        - $ref: "#/components/parameters/ChatProviderParam"
+      responses:
+        "202":
+          description: 접수
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiResponseEmpty" }
+        "401":
+          $ref: "#/components/responses/Unauthorized_401"
+        "404":
+          $ref: "#/components/responses/NotFound_404"
+        "409":
+          $ref: "#/components/responses/Conflict_409"
+        "429":
+          $ref: "#/components/responses/RateLimited_429"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable_503"
+
+  /chat/discord/interactions:
+    post:
+      tags: [chat]
+      summary: Discord interactions 수신 (Discord 전용)
+      description: |
+        JWT 없음 — `X-Signature-Ed25519`·`X-Signature-Timestamp` 를 원문 본문으로 검증한다.
+        틀리거나 5분보다 오래됐거나 64KB 를 넘거나 서버에 설정이 없으면 401(본문 없음).
+        응답은 `ApiResponse` 봉투가 아니라 Discord interaction response 다(PING → `{"type": 1}`).
+        해석할 수 없는 상호작용은 400. FE 는 호출하지 않는다.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: Discord interaction response
+          content:
+            application/json:
+              schema: { type: object }
+        "400":
+          description: 해석할 수 없는 본문
+        "401":
+          description: 서명 검증 실패
+
 # ────────────────────────────────────────────────────────────────────────────────
 components:
   # ────────────────────────────────────────────────────────────────────────────────
@@ -4798,6 +4969,12 @@ components:
   # ════════════════════════════════════════════════════════════════════════════
   parameters:
     # ════════════════════════════════════════════════════════════════════════════
+    ChatProviderParam:
+      in: path
+      name: provider
+      required: true
+      schema: { type: string, enum: [discord, slack] }
+      description: "slack 은 아직 지원하지 않는다(`available: false`, 연결하면 503)."
     TodoIdPath:
       in: path
       name: todo_id
@@ -4914,6 +5091,7 @@ components:
         - `AI_CONVERSATION_NOT_FOUND` / `AI_PROPOSAL_NOT_FOUND` / `AI_MEMORY_NOT_FOUND` / `AI_SCHEDULE_NOT_FOUND`
         - `TRASH_ITEM_NOT_FOUND` — 휴지통에 없음(이미 되살렸거나 영구 삭제됨, 또는 다른 사용자 것)
         - `EXPORT_NOT_FOUND` — 내보내기가 없거나 본인 것이 아님(파일이 이미 지워진 경우 포함)
+        - `CHAT_NOT_CONNECTED` — 그 메신저를 연결하지 않음
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
@@ -4926,6 +5104,8 @@ components:
       description: |
         상태 충돌 (중복·이미 진행 중 등). 가능한 코드:
         - `USER_EMAIL_DUPLICATED` — 이메일 중복 가입
+        - `CHAT_ACCOUNT_ALREADY_LINKED` — 그 Discord 계정은 다른 ARCHIVE 계정에 연결됨(callback postMessage)
+        - `CHAT_DELIVERY_BLOCKED` — Discord DM 을 보낼 수 없음(공통 서버 없음·DM 차단)
         - `TODO_ALREADY_COMPLETED` / `TODO_ALREADY_IN_PROGRESS`
         - `JOURNAL_ENTRY_ALREADY_EXISTS`
         - `EXPORT_IN_PROGRESS` — 이미 만들고 있는 내보내기가 있음(사용자당 하나)
@@ -4987,6 +5167,7 @@ components:
       description: |
         호출 한도 초과. 가능한 코드:
         - `GITHUB_RATE_LIMITED` — GitHub API rate limit 초과 (잠시 후 재시도)
+        - `CHAT_SEND_RATE_LIMITED` — `send-now` 1분 1회·24시간 5회 초과
         - `AI_USAGE_LIMIT_EXCEEDED` — 사용자별 AI 비서 요청 하루·한 달 상한 초과. `details[0]` 에 `{ scope: day|month, used, limit }`
         - `RETRO_SUMMARY_RATE_LIMIT_EXCEEDED` — 사용자별 AI 요약 생성 한도(7일 sliding window) 초과.
           `details[0]` 에 `{ summaryType, limit, windowSeconds, retryAfterSeconds }` 포함.
@@ -5016,6 +5197,7 @@ components:
         - `AUTH_OAUTH_PROVIDER_RESPONSE_INVALID` — [v2, OAuth callback] provider 응답 형식 이상·요청 거부
         - `GITHUB_RESPONSE_INVALID` — [v2] GitHub 응답 형식 이상
         - `GOOGLE_CALENDAR_RESPONSE_INVALID` — [v2] Google Calendar 응답 형식 이상
+        - `CHAT_OAUTH_FAILED` — Discord OAuth 교환·신원 확인 실패, state 무효(callback postMessage)
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
@@ -5028,6 +5210,7 @@ components:
       description: |
         외부 서비스 일시적 장애. 가능한 코드:
         - `GITHUB_API_UNAVAILABLE` — GitHub API 장애
+        - `CHAT_PROVIDER_UNAVAILABLE` — 서버에 그 메신저 설정이 없음(slack 은 항상)
         - `GOOGLE_CALENDAR_API_UNAVAILABLE` — Google Calendar API 장애
         - `AUTH_OAUTH_PROVIDER_UNAVAILABLE` — [v2, OAuth callback] OAuth provider 일시 장애
         - `EMAIL_DELIVERY_FAILED` — [v2] 메일 서버 발송 실패 (v1: `500 INTERNAL_ERROR`)
@@ -5054,6 +5237,83 @@ components:
         status: { type: string, enum: [success, accepted] }
         code: { type: string, example: OK }
         data: { type: "null" }
+
+    ChatConnectionResponse:
+      type: object
+      required: [provider, available, connected, status, accountName, schedule, freeSlot, retro, lastSentAt]
+      properties:
+        provider: { type: string, enum: [discord, slack] }
+        available: { type: boolean, description: 서버에 이 메신저 설정이 있는지 }
+        connected: { type: boolean }
+        status: { type: string, enum: ["off", ok, blocked], description: "blocked = 연결했지만 DM 을 보낼 수 없음" }
+        accountName: { type: string, nullable: true }
+        schedule:
+          type: object
+          required: [enabled, leadMinutes]
+          properties:
+            enabled: { type: boolean, default: true }
+            leadMinutes: { type: integer, enum: [0, 5, 10, 30], default: 10 }
+        freeSlot:
+          type: object
+          required: [enabled]
+          properties:
+            enabled: { type: boolean, default: true }
+        retro:
+          type: object
+          required: [enabled, at]
+          properties:
+            enabled: { type: boolean, default: true }
+            at: { type: string, example: "21:30", description: "HH:MM, 사용자 시간대" }
+        lastSentAt: { type: string, format: date-time, nullable: true }
+
+    UpdateChatConnectionRequest:
+      type: object
+      description: 보낸 필드만 바꾼다. null 은 보내지 않은 것과 같다.
+      properties:
+        schedule:
+          type: object
+          properties:
+            enabled: { type: boolean }
+            leadMinutes: { type: integer, enum: [0, 5, 10, 30] }
+        freeSlot:
+          type: object
+          properties:
+            enabled: { type: boolean }
+        retro:
+          type: object
+          properties:
+            enabled: { type: boolean }
+            at: { type: string, pattern: '^([01]\d|2[0-3]):[0-5]\d$' }
+
+    ApiResponseChatConnection:
+      type: object
+      required: [status, code, data]
+      properties:
+        status: { type: string, enum: [success] }
+        code: { type: string, example: OK }
+        data: { $ref: "#/components/schemas/ChatConnectionResponse" }
+
+    ApiResponseChatConnectionList:
+      type: object
+      required: [status, code, data]
+      properties:
+        status: { type: string, enum: [success] }
+        code: { type: string, example: OK }
+        data:
+          type: array
+          items: { $ref: "#/components/schemas/ChatConnectionResponse" }
+
+    ApiResponseChatAuthorizeUrl:
+      type: object
+      required: [status, code, data]
+      properties:
+        status: { type: string, enum: [success] }
+        code: { type: string, example: OK }
+        data:
+          type: object
+          required: [authorizeUrl]
+          properties:
+            authorizeUrl: { type: string }
 
     ErrorResponse:
       type: object

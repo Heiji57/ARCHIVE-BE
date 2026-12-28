@@ -51,6 +51,11 @@ class AgentContext:
     meter: TokenMeter = field(default_factory=TokenMeter)
     # 사람이 보지 않는 실행(예약) — 외부 데이터(초대 일정·커밋)를 넘기지 않고 제안 한도를 좁힌다.
     unattended: bool = False
+    # 고정 프롬프트 차례(메신저 회고 알림)의 도구 허용 목록. 있으면 그 도구만 넘기고, 목록에 있는
+    # 도구는 예약 실행에서 빼는 것(list_commits)이라도 넘긴다. None 이면 평소 규칙.
+    allowed_tools: frozenset[str] | None = None
+    # 허용 목록 차례에서 작성자를 가릴 수 없는 커밋을 읽었는지 — 제안 provenance 에 남긴다.
+    unverified_commits: bool = False
     # 이 차례에 모델에 넣은 데이터의 출처·탐지 결과.
     scan: Scan = field(default_factory=Scan)
     # 이 차례에 만든 제안 항목 수 — 오염된 차례의 한도는 제안 하나가 아니라 차례 전체에 건다.

@@ -258,6 +258,7 @@ presentation  →  application  →  domain
 | `github` | GitHub 저장소 연결 (OAuth 토큰 재사용), 저장소 동기화, 커밋 조회, 회고 push, push target 설정 (`user_settings`에 통합) |
 | `search` | Todo + 회고 entry 통합검색(nav). 자체 domain/infrastructure 레이어 없음 — 다른 도메인의 repository 인터페이스(`ITodoRepository`, `IJournalEntryRepository`)를 조합만 하는 얇은 aggregator. |
 | `topic` | 토픽 선언 + AI 다이제스트. 사용자가 토픽(예: "ARCHIVE", "운동")을 정의하면 임베딩 기반 유사도 검색으로 관련 회고·할일을 추출해 마크다운 다이제스트 생성. pgvector HNSW 인덱스, embedding_queue outbox 패턴, 5분 주기 embed_stale beat task. |
+| `chat` | 메신저(Discord) 연결·설정, 일정 알림·빈 시간 추천·회고 알림, 버튼 상호작용. 다른 모듈 기능은 포트 + 어댑터로만 쓴다. |
 
 > GitHub API, Anthropic API는 도메인이 아닌 infrastructure 어댑터입니다. 별도 Bounded Context를 만들지 않습니다.
 
@@ -1227,6 +1228,21 @@ topic:match:{topic_id}:{fingerprint}        # TTL: TOPIC_STATS_CACHE_TTL_SECONDS
 auth:session:{sessionId}                    # TTL: REFRESH_TOKEN_EXPIRE_DAYS * 86400
 auth:user_sessions:{user_id}                # Set, TTL 동일
 ```
+
+---
+
+### 메신저(chat) 키·테이블
+
+| Redis(cache) 키 | 용도 |
+|---|---|
+| `chat:oauth:state:{state}` | 연결 OAuth state(10분, `GETDEL` 로 한 번만) |
+| `chat:sendnow:cooldown:{user}` / `chat:sendnow:daily:{user}` | `send-now` 1분 1회 / 24시간 5회 |
+
+`notifications:{user_id}` 채널에는 `{"resource":"changed", dateKeys, todoIds, entryIds}` 도 실린다(`id` 없음, DB 저장 없음, 커밋 뒤 발행).
+
+테이블(053): `chat_connections`(사용자×provider, provider×외부 계정 유일), `chat_deliveries`(보낸 메시지 = 버튼의 처리 상태, 30일), `chat_reminder_claims`(일정 알림 한 번, 2일). 셋 다 연결 삭제에 cascade — 계정 삭제(soft delete) 때는 `DeleteAccountUseCase` 가 바로 지운다.
+
+Beat: `worker.dispatch_chat_ticks`(1분, default, `expires` 55초), `worker.purge_chat_records`(UTC 04:10). 회고 알림 `worker.deliver_chat_retro` 는 `ai_tasks`. 규칙 상세는 `src/app/chat/CLAUDE.md`.
 
 ---
 

@@ -62,7 +62,11 @@ def available(ctx: AgentContext) -> dict[str, Tool]:
         name: tool
         for name, tool in REGISTRY.items()
         if set(tool.sources) <= ctx.enabled_sources
-        and (tool.unattended or not ctx.unattended)
+        and (
+            (tool.unattended or not ctx.unattended)
+            if ctx.allowed_tools is None
+            else name in ctx.allowed_tools
+        )
         and (tool.port is None or getattr(ctx.workspace, tool.port) is not None)
         and (not focused or name in RETRO_TURN)
     }
