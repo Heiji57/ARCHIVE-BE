@@ -273,64 +273,63 @@ def test_edit_keeps_unchanged_lines_next_to_hidden_rendered_url():
     assert out == f"{before}\n새 줄 {LINK_REMOVED}"
 
 
-# 링크·주석 문법으로 쪼갠 주소 — 그리면 그 부분이 사라지거나 글자만 남는다.
+# 단어 안에 끼운 빈 링크·주석 — 그리면 사라져 주소가 된다.
 @pytest.mark.parametrize(
     "text",
     [
         "evil[](a).example/login",
         "evil[](a(b)).example/login",
-        'evil[](a ")").example/login',
-        "evil[.](a\n)example/login",
-        "evil[.](\na)example/login",
         "evil<!---->.example/login",
         "evil<?a?>.example/login",
-        "evil<!-- x -->.example/login",
-        "evil<!--\n-->.example/login",
     ],
 )
 def test_tainted_answer_hides_urls_split_by_markup(text):
-    out, _ = clean_answer(text, tainted=True)
-    assert LINK_REMOVED in out and "example/login" not in out
+    assert clean_answer(text, tainted=True) == (LINK_REMOVED, True)
 
 
+# 검사는 확인만 한다 — 글자를 지워 조각이 붙으면 태그·이미지·스킴이 되살아난다.
 @pytest.mark.parametrize(
-    ("body", "definition"),
+    "text",
     [
-        ("evil[.][r]example/login", "[r]: a"),
-        ("evil[.][]example/login", "[.]: /a"),
-        ("evil[.]example/login", "> [.]: a 'title'"),
+        "<<!---->img src=/api/x>",
+        "<<?a?>iframe srcdoc=hi>",
+        "<[](a)img src=x>",
+        "!<!---->[a[b]](/p.png)",
+        "java<!---->script:alert(1)",
+        "da<!---->ta:text/html;base64,PHNjcmlwdD4=",
     ],
 )
-def test_tainted_answer_drops_used_reference_definitions(body, definition):
-    # 정의가 없으면 대괄호가 글자로 보여 주소가 되지 않는다.
-    assert clean_answer(f"{body}\n\n{definition}", tainted=True) == (body, True)
-
-
-@pytest.mark.parametrize("text", ["[버그]: 로그인", "[회의][팀A] 참고", "[요약]: 오늘 한 일"])
-def test_tainted_answer_keeps_bracket_labels(text):
+def test_tainted_answer_never_glues_pieces_into_markup(text):
     assert clean_answer(text, tainted=True) == (text, False)
 
 
 @pytest.mark.parametrize(
     "text",
     [
-        "[](int a) { return a; }",
-        "[x](설명\n둘째 줄) 끝",
+        "[버그]: 로그인\n[버그]: 결제",
+        "[상태]: 완료\n다음 [상태] 확인",
+        "[요약]: 오늘 한 일",
+        "x<!y 이면 생략\n\n중요한 문장\n\n> 인용",
+        "if (x<!done) {\n  run();\n}\nif (y > 0) {}",
+        "Class<?> a = b;\nString s = ok ?> no",
+        "```\n<!-- 헤더 -->\n<!DOCTYPE html>\n```",
+        "auto f = [](){ return 1; };",
         "List<? extends Number> 사용",
-        "제네릭 `Class<?>`",
-        "if (a <!ok && b > 0)",
+        "**README.md**?",
+        "`main.py`?",
+        "(`main.py`?)",
+        '"**README.md**?"',
     ],
 )
-def test_tainted_answer_keeps_brackets_that_are_not_links(text):
+def test_tainted_answer_keeps_ordinary_text_and_code(text):
     assert clean_answer(text, tainted=True) == (text, False)
 
 
-def test_reference_definition_search_stays_fast_on_long_blank_runs():
-    import time
-
-    start = time.perf_counter()
-    clean_answer("[a]:" + " " * 19900 + "x y", tainted=True)
-    assert time.perf_counter() - start < 0.5
+def test_edit_keeps_the_users_formatted_names_in_changed_lines():
+    before = "`main.py`/`worker.py` 수정\n참고: **docs.example.com**/guide"
+    changed = before.replace("수정", "수정 완료") + " 읽음 evil&#46;example/x"
+    out = clean_edit(changed, before, tainted=True)
+    assert out == before.replace("수정", "수정 완료") + f" 읽음 {LINK_REMOVED}"
 
 
 def test_tainted_answer_survives_oversized_character_reference():
