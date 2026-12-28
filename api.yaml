@@ -1777,7 +1777,8 @@ paths:
         그 차례의 답은 제안 대신 질문이고, `interview`(SSE `questions` 이벤트, `AiMessageResponse.interview`)에 담긴다.
         대답은 다음 메시지의 `context.retroInterview` 로 보낸다 — 카드 없이 `text` 에 그냥 적어도 되고, `skip: true`
         또는 채팅으로 "건너뛰기"라고 하면 기록만으로 초안을 만든다. 답이 모자라면 한 번 더(최대 2번째 `round`) 물을 수 있다.
-        같은 회고를 또 고쳐 달라거나, 질문에 답하지 않고 다른 일을 한 뒤 다시 부탁하면 새로 묻는다.
+        제안한 회고를 이어서 다듬는 부탁("더 짧게")은 다시 묻지 않는다. AI 가 다른 일(할 일·일정 조회 등)을
+        한 뒤나 새 대화에서 부탁하면 새로 묻는다.
         질문·대답도 한 차례라 사용량을 1회씩 쓴다. 예약 실행은 물어볼 사람이 없어 질문하지 않는다.
       requestBody:
         required: true
@@ -1920,14 +1921,19 @@ paths:
         `itemKeys` 를 생략하면 전부. 종류(`kind`)마다 그 모듈의 API 와 같은 규칙·후속 작업을 탄다:
         add = POST /todos, move·todo_update = PATCH /todos/{id}, todo_delete = DELETE /todos/{id}(휴지통),
         retro_draft = POST /entries, retro_edit = PUT /entries/{id}, tag_rename = PATCH /todos/tags/{name},
-        folder_move = 폴더 이동(새 폴더면 만든 뒤), retro_push = POST /github/retrospectives/push.
-        하나라도 실패하면 전부 롤백(retro_push 는 외부로 나가므로 제안 하나에 항목이 늘 하나다).
+        folder_move = 폴더 이동(새 폴더면 만든 뒤), retro_push = POST /github/retrospectives/push,
+        retro_delete = DELETE /entries/{id}(휴지통), tag_delete = DELETE /todos/tags/{name},
+        summary_generate = POST /summaries/generate(이미 있으면 `force=true`).
+        하나라도 실패하면 전부 롤백(retro_push·summary_generate 는 롤백할 수 없는 일이라 제안 하나에 항목이 늘 하나다).
+        summary_generate 는 생성을 **시작**만 한다 — `applied.i1.summary_id` 로 `GET /summaries/{id}/stream` 을 구독한다.
+        7일 생성 한도를 넘으면 `429 RETRO_SUMMARY_RATE_LIMIT_EXCEEDED`(제안한 뒤 다른 곳에서 다 쓴 경우).
         add·retro_draft 를 뺀 모든 종류는 적용 전에 대상이 제안이 본 값(`before`)과 같은지 본다 — 다르면
         `409 AI_PROPOSAL_STALE`(details `[{key, todoId, entryId?}]`). retro_push 는 저장소·공개 여부가 바뀌어도 같은 코드.
         응답 `applied` 에 항목별 결과(`todo_id`/`entry_id`, 만들었는지, 이전 값, 보낸 커밋 `html_url`). 항상 사용자 확인(자동 적용 없음).
 
-        **프롬프트 주입 방어**: 제안의 `provenance.tainted` 가 true 면(다른 사람이 쓴 데이터 — 초대 일정·커밋 —
-        를 읽은 뒤, 또는 지시문 같은 데이터를 본 뒤, 또는 예약 실행에서 만든 제안) `confirmUntrusted: true` 없이 보내면
+        **프롬프트 주입 방어**: 제안의 `provenance.confirmRequired` 가 true 면(다른 사람이 쓴 데이터 — 초대 일정·커밋 —
+        를 읽은 뒤, 또는 지시문 같은 데이터를 본 뒤, 또는 예약 실행에서 만든 제안. 단 읽은 외부 데이터가 커밋뿐이고
+        가린 데이터가 없는 retro_draft·retro_edit 는 예약 실행이 아니면 false) `confirmUntrusted: true` 없이 보내면
         `409 AI_PROPOSAL_CONFIRM_REQUIRED`(details `[{sources, flagged}]`). FE 는 경고("다른 사람이 만든 일정 내용을
         읽고 만든 제안이에요")와 항목을 보여 준 뒤 사용자가 확인하면 `confirmUntrusted: true` 로 다시 보낸다.
       requestBody:
@@ -1940,8 +1946,8 @@ paths:
                 confirmUntrusted:
                   type: boolean
                   default: false
-                  description: "`provenance.tainted` 제안을 사용자가 경고를 보고 적용함"
-      x-error-codes: [AI_PROPOSAL_NOT_FOUND, AI_PROPOSAL_ALREADY_APPLIED, AI_PROPOSAL_STALE, AI_PROPOSAL_CONFIRM_REQUIRED, AI_PROPOSAL_STATE_INVALID, AI_PROPOSAL_ITEMS_INVALID, TODO_BATCH_FAILED, TODO_NOT_FOUND, JOURNAL_ENTRY_ALREADY_EXISTS, JOURNAL_ENTRY_NOT_FOUND, TAG_NOT_FOUND, FOLDER_NOT_FOUND, FOLDER_NAME_DUPLICATED, GITHUB_CONNECTION_NOT_FOUND, GITHUB_TOKEN_INVALID, GITHUB_PUSH_TARGET_NOT_SET, GITHUB_REPOSITORY_NOT_LINKED, GITHUB_PUSH_FAILED, GITHUB_API_UNAVAILABLE]
+                  description: "`provenance.confirmRequired` 제안을 사용자가 경고를 보고 적용함"
+      x-error-codes: [AI_PROPOSAL_NOT_FOUND, AI_PROPOSAL_ALREADY_APPLIED, AI_PROPOSAL_STALE, AI_PROPOSAL_CONFIRM_REQUIRED, AI_PROPOSAL_STATE_INVALID, AI_PROPOSAL_ITEMS_INVALID, TODO_BATCH_FAILED, TODO_NOT_FOUND, JOURNAL_ENTRY_ALREADY_EXISTS, JOURNAL_ENTRY_NOT_FOUND, TAG_NOT_FOUND, FOLDER_NOT_FOUND, FOLDER_NAME_DUPLICATED, GITHUB_CONNECTION_NOT_FOUND, GITHUB_TOKEN_INVALID, GITHUB_PUSH_TARGET_NOT_SET, GITHUB_REPOSITORY_NOT_LINKED, GITHUB_PUSH_FAILED, GITHUB_API_UNAVAILABLE, RETRO_SUMMARY_RATE_LIMIT_EXCEEDED]
       responses:
         "200":
           description: OK
@@ -1961,6 +1967,8 @@ paths:
           $ref: "#/components/responses/NotFound_404"
         "409":
           $ref: "#/components/responses/Conflict_409"
+        "429":
+          $ref: "#/components/responses/RateLimited_429"
         "502":
           $ref: "#/components/responses/BadGateway_502"
         "503":
@@ -1973,9 +1981,11 @@ paths:
       tags: [ai]
       summary: 제안 되돌리기 (적용한 것만)
       description: |
-        만든 할 일·회고는 지우고, 바꾼 할 일·회고·태그·폴더는 이전 값으로, 휴지통으로 보낸 할 일은 되살린다.
+        만든 할 일·회고는 지우고, 바꾼 할 일·회고·태그·폴더는 이전 값으로, 휴지통으로 보낸 할 일·회고는 되살리고, 지운 태그는 붙어 있던 할 일에 색·순서와 함께 다시 붙인다
+        (그사이 지웠거나 태그가 10개로 찬 할 일은 건너뛰고, 이 경우 `skipped` 에 넣지 않는다. 할 일 안에서 태그 순서는 맨 뒤가 된다).
+        지운 회고의 날짜에 새 회고가 생겼으면 되살리지 않고 `skipped`.
         적용 뒤 사용자가 그 대상을 또 고쳤거나 지웠으면(이전 마감이 옮긴 날짜보다 앞서게 된 할 일 포함) 그 항목은 건드리지 않고 `skipped` 에 key 를 넣는다. 상태는 `undone`.
-        제안의 `undoable` 이 false 면(GitHub 로 보냄, 태그 합치기) `409 AI_PROPOSAL_STATE_INVALID` — 버튼을 두지 않는다.
+        제안의 `undoable` 이 false 면(GitHub 로 보냄, 태그 합치기, AI 요약 만들기) `409 AI_PROPOSAL_STATE_INVALID` — 버튼을 두지 않는다.
         폴더 이동을 되돌려도 새로 만든 폴더는 남는다.
       x-error-codes: [AI_PROPOSAL_NOT_FOUND, AI_PROPOSAL_STATE_INVALID, TODO_BATCH_FAILED]
       responses:
@@ -4934,7 +4944,7 @@ components:
         - `CALENDAR_NAME_DUPLICATE` — 같은 사용자 안에서 캘린더 이름 중복
         - `AI_PROPOSAL_ALREADY_APPLIED` — 이미 적용한 제안
         - `AI_PROPOSAL_STALE` — 적용 전에 대상(할 일·회고·태그·폴더·보낼 저장소)이 바뀜. `details` 에 `[{key, todoId, entryId?}]`
-        - `AI_PROPOSAL_CONFIRM_REQUIRED` — 다른 사람이 쓴 데이터를 읽은 뒤 만든 제안(`provenance.tainted`) — `confirmUntrusted: true` 로 다시. `details` 에 `[{sources, flagged}]`
+        - `AI_PROPOSAL_CONFIRM_REQUIRED` — 다른 사람이 쓴 데이터를 읽은 뒤 만든 제안(`provenance.confirmRequired`) — `confirmUntrusted: true` 로 다시. `details` 에 `[{sources, flagged}]`
         - `AI_SUGGESTION_STALE` — 추천을 적용한 뒤 사용자가 그 할 일을 또 고침(또는 지움) — 되돌리지 않음. `details` 에 `[{todoId}]`
         - `AI_PROPOSAL_STATE_INVALID` — 지금 상태에서 할 수 없는 동작(적용 안 한 제안 되돌리기, 넘긴 제안 적용, 되돌릴 수 없는 제안 되돌리기 등)
       content:
@@ -5572,20 +5582,22 @@ components:
         id: { type: string }
         provenance:
           type: object
-          required: [tainted, sources, flagged, unattended]
+          required: [tainted, confirmRequired, sources, flagged, unattended]
           description: |
-            제안을 만들기 전에 모델이 읽은 데이터(프롬프트 주입 방어). `tainted` 면 FE 는 경고를 띄우고 적용에
-            `confirmUntrusted: true` 가 필요하다. 오염된 차례(대화 기록에 오염된 차례가 있는 경우 포함)의 제안은 차례 전체
-            항목 5개(회고 초안 포함)·날짜 이동 30일 안이다. 이런 제안으로 만든 할 일·회고는 이후 AI 가 외부 데이터로 읽는다. 요약·제목·회고 초안은 서버가 이미지·HTML·숨긴 링크를
+            제안을 만들기 전에 모델이 읽은 데이터(프롬프트 주입 방어). `confirmRequired` 면 FE 는 경고 창을 띄우고 적용에
+            `confirmUntrusted: true` 가 필요하다. `tainted` 인데 `confirmRequired` 가 false 면(커밋만 읽고 쓴 회고) 카드 안에
+            안내만 보인다. 오염된 차례(대화 기록에 오염된 차례가 있는 경우 포함)의 제안은 차례 전체 항목 5개(회고 초안·수정은
+            따로 7개)·날짜 이동 30일 안이다(지난 날짜의 새 회고는 제한 없음). 이런 제안으로 만든 할 일·회고는 이후 AI 가 외부 데이터로 읽는다. 요약·제목·회고 초안은 서버가 이미지·HTML·숨긴 링크를
             뺀다 — FE 는 일반 텍스트로만 그린다.
           properties:
             tainted: { type: boolean, description: "외부 출처를 읽었거나, 지시문 같은 데이터를 가렸거나, 예약 실행" }
-            sources: { type: array, items: { type: string, enum: [google_invite, github, ai_tainted, ai_derived, notification, history] }, description: "읽은 외부 출처 — ai_derived 는 AI 가 쓴 요약·주제 정리, notification 은 알림 글, history 는 대화 기록에 오염된 차례가 있음" }
+            confirmRequired: { type: boolean, description: "적용 전에 사용자 확인이 필요한지. 읽은 외부 데이터가 커밋(github·ai_commit)뿐이고 `flagged` 0 인 retro_draft·retro_edit 는 예약 실행이 아니면 false, 그 밖은 tainted 와 같다" }
+            sources: { type: array, items: { type: string, enum: [google_invite, github, ai_commit, ai_tainted, ai_derived, notification, history] }, description: "읽은 외부 출처(대화의 앞선 차례가 읽은 것 포함) — ai_commit 은 커밋만 읽고 AI 가 쓴 회고, ai_derived 는 AI 가 쓴 요약·주제 정리, notification 은 알림 글, history 는 대화 기록에 오염된 차례가 있음" }
             flagged: { type: integer, description: 지시문처럼 보여 모델에게 가린 데이터 수 }
             unattended: { type: boolean, description: 사람이 보지 않는 예약 실행에서 만든 제안 }
         kind:
           type: string
-          enum: [add, move, todo_update, todo_delete, retro_draft, retro_edit, tag_rename, folder_move, retro_push]
+          enum: [add, move, todo_update, todo_delete, retro_draft, retro_edit, tag_rename, folder_move, retro_push, retro_delete, tag_delete, summary_generate]
           description: |
             항목 `before`/`after` 의 모양은 종류마다 다르다(키는 snake_case, 시각은 UTC ISO):
             - `add` 새 할 일 — before null, after `{date_key, start_time?, end_time?, timezone?}`
@@ -5597,6 +5609,9 @@ components:
             - `tag_rename` 태그 — before `{name, count}`, after `{name, merge}`(merge true 면 이미 있는 태그와 합침)
             - `folder_move` 회고를 폴더로 — before `{folder_id, folder_name}`, after `{retro_type: daily|weekly|monthly|annual, folder_id, folder_name}`(folder_id null = 새 폴더)
             - `retro_push` GitHub 로 — before `{date_key, retro_type, content}`(보낼 글), after `{repository, private}`
+            - `retro_delete` 회고를 휴지통으로 — before `{date_key, retro_type: daily|weekly|monthly|yearly, content}`, after **null**
+            - `tag_delete` 모든 할 일에서 태그 빼기(할 일은 남음) — before `{name, count}`, after **null**
+            - `summary_generate` AI 요약 만들기 — before null(처음) 또는 `{summary_id, content, edited}`(다시 만들기 — 이 글은 사라진다. edited = 사용자가 고친 글), after `{summary_type: weekly|monthly|annual, from, to, ongoing, remaining}`(ongoing = 아직 안 끝난 기간이라 지금까지의 기록만 담기고 자동 요약이 다시 만들지 않는다, remaining = 적용 전 남은 7일 생성 횟수)
             FE 는 모르는 종류를 "추가" 로 보여 주지 않는다.
         undoable:
           type: boolean
@@ -5612,14 +5627,14 @@ components:
             properties:
               key: { type: string, example: i1 }
               todoId: { type: string, nullable: true, description: 대상 할 일(가상 반복 회차 id 가능) }
-              entryId: { type: string, description: "대상 회고 — retro_edit·retro_push·folder_move 에만" }
+              entryId: { type: string, description: "대상 회고 — retro_edit·retro_delete·retro_push·folder_move 에만" }
               title: { type: string }
               before: { type: object, nullable: true, additionalProperties: true, description: "`kind` 설명 참고" }
-              after: { type: object, nullable: true, additionalProperties: true, description: "`kind` 설명 참고 — todo_delete 는 null" }
+              after: { type: object, nullable: true, additionalProperties: true, description: "`kind` 설명 참고 — todo_delete·retro_delete·tag_delete 는 null" }
               clash: { type: array, items: { type: string }, description: 같은 시간에 이미 있는 할 일 id(서버 계산) }
               effects: { type: array, items: { type: string, enum: [google_calendar] }, description: 연결된 Google 일정도 함께 바뀌거나 지워짐 }
               undoable: { type: boolean, description: "false 면 이 항목은 되돌릴 수 없음(없으면 true)" }
-        applied: { type: object, nullable: true, description: "항목별 적용 결과 {key: {todo_id|entry_id, created, previous?, after?, html_url?, commit_sha?}}" }
+        applied: { type: object, nullable: true, description: "항목별 적용 결과 {key: {todo_id|entry_id|summary_id, created, previous?, after?, html_url?, commit_sha?}}" }
 
     AiSettingsResponse:
       type: object

@@ -223,6 +223,10 @@ def _answer_context(reply_to: str | None, outcome: AgentOutcome) -> dict[str, An
     if outcome.tainted:
         context["tainted"] = True
         context["sources"] = list(outcome.external_sources)
+        context["flagged"] = outcome.flagged
+    elif outcome.external_sources:
+        # 물려받기만 했다 — 오염 표시는 이어 가지 않되(창을 벗어나면 풀림) 출처는 남긴다.
+        context["inheritedSources"] = list(outcome.external_sources)
     if outcome.interview:
         context["interview"] = outcome.interview
     return context

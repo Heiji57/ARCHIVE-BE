@@ -1,4 +1,6 @@
-"""태그 도구 — 목록, 이름 바꾸기·합치기 제안. 할 일 하나의 태그는 propose_updates 로 바꾼다."""
+"""태그 도구 — 목록, 이름 바꾸기·합치기·지우기 제안.
+
+할 일 하나의 태그는 propose_updates 로 바꾼다."""
 
 from typing import Any
 
@@ -70,6 +72,30 @@ async def _propose_tag_renames(ctx: AgentContext, args: dict[str, Any]) -> dict[
     return await save_proposal(ctx, "tag_rename", args.get("summary"), items)
 
 
+async def _propose_tag_deletes(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
+    assert ctx.workspace.tags is not None
+    raw_items = items_arg(ctx, args)
+    counts = {t["name"]: t["count"] for t in await ctx.workspace.tags.list_all(ctx.user_id)}
+    items: list[dict[str, Any]] = []
+    for n, raw in enumerate(raw_items, start=1):
+        name = str(raw.get("name") or "")
+        if name not in counts:
+            raise ToolError(f"unknown tag {name!r} — use names from list_tags")
+        if any(i["title"] == name for i in items):
+            raise ToolError(f"{name!r} appears twice")
+        items.append(
+            {
+                "key": f"i{n}",
+                "todoId": None,
+                "title": name,
+                "before": {"name": name, "count": counts[name]},
+                "after": None,
+                "clash": [],
+            }
+        )
+    return await save_proposal(ctx, "tag_delete", args.get("summary"), items)
+
+
 TOOLS = [
     Tool(
         ToolSpec(
@@ -94,6 +120,18 @@ TOOLS = [
         ),
         _propose_tag_renames,
         ("todo",),
+        port="tags",
+    ),
+    Tool(
+        ToolSpec(
+            "propose_tag_deletes",
+            "Propose removing tags from ALL todos that use them (the todos stay). Only when the "
+            "user asked to delete a tag. To take a tag off one todo use propose_updates.",
+            proposal_schema({"name": {"type": "string"}}, ["name"]),
+        ),
+        _propose_tag_deletes,
+        ("todo",),
+        unattended=False,
         port="tags",
     ),
 ]

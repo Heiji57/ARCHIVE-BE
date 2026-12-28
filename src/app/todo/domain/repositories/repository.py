@@ -63,6 +63,14 @@ class ITodoRepository(ABC):
         ...
 
     @abstractmethod
+    async def add_tag(
+        self, user_id: str, name: str, todo_ids: list[str], max_tags: int
+    ) -> list[str]:
+        """todo_ids 중 이 태그가 없고 태그가 max_tags 개 미만인 할 일(휴지통 포함) 끝에 붙인다.
+        바뀐 할 일 id 목록."""
+        ...
+
+    @abstractmethod
     async def count_open_due(self, user_id: str, today: str) -> tuple[int, int]:
         """(오늘 마감, 지난 마감) 개수 — 끝내지 않은 실제 row 만. 마감 알림용.
 

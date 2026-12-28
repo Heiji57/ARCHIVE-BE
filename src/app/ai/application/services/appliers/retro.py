@@ -1,4 +1,4 @@
-"""회고 제안 — 새 회고, 섹션 고치기, GitHub 로 보내기."""
+"""회고 제안 — 새 회고, 섹션 고치기, 휴지통으로, GitHub 로 보내기."""
 
 from typing import Any
 
@@ -59,11 +59,31 @@ class RetroEditApplier:
         entry = await self._retros.get(user_id, record["entry_id"])
         if entry is None or entry["content"] != record["content"]:
             return False
-        # 출처(ai_tainted)는 되돌려도 남는다 — 비어 있을 때만 채우고 지우지 않는 규칙(안전한 쪽).
+        # 출처(ai_tainted·ai_commit)는 되돌려도 남는다.
+        # 비어 있을 때만 채우고 지우지 않는 규칙(안전한 쪽).
         await self._retros.update_content(
             user_id, record["entry_id"], record["previous"]["content"]
         )
         return True
+
+
+class RetroDeleteApplier:
+    def __init__(self, retros: RetroPort) -> None:
+        self._retros = retros
+
+    async def is_stale(self, user_id: str, item: dict[str, Any]) -> bool:
+        entry = await self._retros.get(user_id, item["entryId"])
+        return entry is None or entry["content"] != item["before"]["content"]
+
+    async def apply(
+        self, user_id: str, proposal: Proposal, item: dict[str, Any], origin: str | None
+    ) -> dict[str, Any]:
+        await self._retros.delete(user_id, item["entryId"])
+        return {"entry_id": item["entryId"], "created": False, "deleted": True}
+
+    async def undo(self, user_id: str, item: dict[str, Any], record: dict[str, Any]) -> bool:
+        # 이미 되살렸거나 완전히 지웠거나, 그 날짜에 새 회고를 썼으면 False
+        return await self._retros.restore(user_id, record["entry_id"])
 
 
 class RetroPushApplier:

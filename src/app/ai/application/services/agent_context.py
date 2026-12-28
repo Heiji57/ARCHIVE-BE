@@ -55,6 +55,7 @@ class AgentContext:
     scan: Scan = field(default_factory=Scan)
     # 이 차례에 만든 제안 항목 수 — 오염된 차례의 한도는 제안 하나가 아니라 차례 전체에 건다.
     proposed_items: int = 0
+    proposed_retros: int = 0  # 회고 초안·수정은 따로 센다
     proposal_ids: list[str] = field(default_factory=list)
     # 모델이 보는 만큼의 대화 기록 — 회고 인터뷰를 거쳤는지 여기서 확인한다(run_turn 이 채운다).
     history: list[ChatMessage] = field(default_factory=list)

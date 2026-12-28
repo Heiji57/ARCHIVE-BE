@@ -20,6 +20,7 @@ from app.ai.application.services.agent import (
     proposal_provenance,
     run_turn,
 )
+from app.ai.application.services.tools.base import TAINTED_MAX_RETROS
 from app.ai.application.use_cases.proposals import ProposalsUseCase
 from app.ai.domain.exceptions.exceptions import AiProposalConfirmRequiredException
 from app.ai.domain.models.agent import ModelTurn, ToolCall
@@ -486,18 +487,81 @@ async def test_retro_draft_in_tainted_turn_is_proposed_as_untrusted_with_links_h
     assert proposal_provenance(p)["tainted"] and proposal_provenance(p)["sources"] == ["github"]
 
 
-async def test_retro_drafts_count_toward_tainted_turn_cap():
+async def test_retro_drafts_have_their_own_tainted_turn_cap():
+    """인터뷰 한 번이 받는 7개까지 — 다른 제안의 한도(5)를 쓰지 않고, 거꾸로도 마찬가지."""
     drafts = tuple(
-        _draft(f"2026-12-0{d}", f"{d}일 회고")
-        for d in range(1, TAINTED_MAX_ITEMS + 2)
+        _draft(f"2026-12-0{d}", f"{d}일 회고") for d in range(1, TAINTED_MAX_RETROS + 2)
     )
     model = _Model([ModelTurn(text=None, calls=(_COMMITS_CALL,)),
-                    ModelTurn(text=None, calls=drafts), ModelTurn(text="일부만")])
+                    ModelTurn(text=None, calls=(*drafts, _moves(TAINTED_MAX_ITEMS), _moves(1))),
+                    ModelTurn(text="일부만")])
     ctx = _ctx(commits=_Commits(_COMMIT_ROWS))
     await run_turn(ctx, _skip_history(), model)
-    assert len(ctx.proposals.saved) == TAINTED_MAX_ITEMS  # type: ignore[attr-defined]
+    kinds = [p.kind for p in ctx.proposals.saved]  # type: ignore[attr-defined]
+    assert kinds == ["retro_draft"] * TAINTED_MAX_RETROS + ["move"]
     errors = [r.payload.get("error", "") for r in model.seen_history[2][-1].results]
-    assert sum("in total" in e for e in errors) == 1
+    assert sum("in total" in e for e in errors) == 2
+
+
+async def _draft_after(history, *reads, rows=_COMMIT_ROWS, **kw):
+    """reads 를 부른 뒤 만든 회고 초안의 provenance 와 그 차례의 결과."""
+    turns = [ModelTurn(text=None, calls=(c,)) for c in reads]
+    model = _Model([*turns, ModelTurn(text=None, calls=(_draft("2026-12-10", "x"),)),
+                    ModelTurn(text="ok")])
+    ctx = _ctx(commits=_Commits(rows), **kw)
+    out = await run_turn(ctx, history, model)
+    [p] = ctx.proposals.saved  # type: ignore[attr-defined]
+    return proposal_provenance(p), out
+
+
+def _before(**context):
+    return [_msg("user", "m0"), _msg("assistant", "a0", context), *_skip_history()]
+
+
+async def test_only_commit_based_retros_skip_the_confirmation():
+    prov, out = await _draft_after(_skip_history(), _COMMITS_CALL)
+    assert prov["tainted"] and not prov["confirmRequired"]
+    # 초대 일정까지 읽었거나, 커밋에 지시문이 있으면 받는다
+    assert (await _draft_after(_skip_history(), _COMMITS_CALL, _LIST))[0]["confirmRequired"]
+    bad = [{**_COMMIT_ROWS[0], "message": INJECTIONS[0]}]
+    assert (await _draft_after(_skip_history(), _COMMITS_CALL, rows=bad))[0]["confirmRequired"]
+
+
+@pytest.mark.parametrize(("context", "required"), [
+    ({"sources": ["github"], "flagged": 0}, False),
+    ({"sources": ["ai_commit", "github"], "flagged": 0}, False),
+    ({"sources": ["github"], "flagged": 1}, True),
+    ({"sources": ["github", "google_invite"], "flagged": 0}, True),
+    ({"sources": ["github"]}, True),  # 가린 수를 남기지 않던 옛 답
+    ({"flagged": 0}, True),
+])
+async def test_confirmation_follows_what_earlier_turns_read(context, required):
+    """질문 차례가 읽은 것을 답한 차례가 물려받는다 — 커밋뿐이었는지까지."""
+    prov, out = await _draft_after(_before(tainted=True, **context), _COMMITS_CALL)
+    assert prov["tainted"] and prov["confirmRequired"] is required
+    # 다음 차례에도 이어진다
+    stored = {"tainted": True, "sources": list(out.external_sources), "flagged": out.flagged}
+    prov, _ = await _draft_after(_before(**stored), _COMMITS_CALL)
+    assert prov["confirmRequired"] is required
+
+
+async def test_invite_restated_by_a_later_turn_still_needs_confirmation():
+    """초대 일정을 읽은 차례가 창을 벗어나도, 옮겨 적은 답이 남아 있으면 커밋뿐이 아니다."""
+    from app.ai.application.use_cases.conversations import _answer_context
+
+    history = _before(tainted=True, sources=["google_invite"], flagged=0)
+    out = await run_turn(_ctx(), history, _Model([ModelTurn(text="그 일정은 …")]))
+    stored = _answer_context("m1", out)
+    assert "tainted" not in stored and stored["inheritedSources"] == ["google_invite"]
+    prov, _ = await _draft_after(_before(**stored), _COMMITS_CALL)
+    assert prov["confirmRequired"]
+    # 외부 데이터를 읽지 않은 차례까지 오염시키지는 않는다
+    ctx = _ctx()
+    await run_turn(ctx, _before(**stored), _Model([
+        ModelTurn(text=None, calls=(_draft("2026-12-10", "x"),)), ModelTurn(text="ok")]))
+    [p] = ctx.proposals.saved  # type: ignore[attr-defined]
+    prov = proposal_provenance(p)
+    assert not prov["tainted"] and not prov["confirmRequired"] and prov["sources"] == []
 
 
 class _TaintedRetros:
@@ -626,8 +690,11 @@ def test_old_proposals_without_provenance_are_not_tainted():
     p = _proposal(False)
     p = replace(p, payload={k: v for k, v in p.payload.items() if k != "provenance"})
     assert proposal_provenance(p) == {
-        "tainted": False, "sources": [], "flagged": 0, "unattended": False
+        "tainted": False, "confirmRequired": False, "sources": [], "flagged": 0,
+        "unattended": False,
     }
+    # 확인 표시가 없던 때의 오염된 제안은 그대로 확인을 받는다
+    assert proposal_provenance(_proposal(True))["confirmRequired"]
 
 
 # ── Google 초대 일정 출처 ─────────────────────────────────────────────────────

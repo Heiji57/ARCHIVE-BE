@@ -1,4 +1,4 @@
-"""정리 제안 — 태그 이름 바꾸기·합치기, 회고를 폴더로."""
+"""정리 제안 — 태그 이름 바꾸기·합치기·지우기, 회고를 폴더로."""
 
 from typing import Any
 
@@ -47,6 +47,27 @@ class TagRenameApplier:
         ):
             return False
         await self._tags.rename(user_id, record["new_name"], record["name"])
+        return True
+
+
+class TagDeleteApplier:
+    def __init__(self, tags: TagPort) -> None:
+        self._tags = tags
+
+    async def is_stale(self, user_id: str, item: dict[str, Any]) -> bool:
+        # 카드가 보여 준 할 일 수와 다르면 다시 보게 한다 — 모르는 할 일에서까지 빠지지 않게.
+        before = item["before"]
+        counts = {t["name"]: t["count"] for t in await self._tags.list_all(user_id)}
+        return bool(counts.get(before["name"]) != before["count"])
+
+    async def apply(
+        self, user_id: str, proposal: Proposal, item: dict[str, Any], origin: str | None
+    ) -> dict[str, Any]:
+        deleted = await self._tags.delete(user_id, item["before"]["name"])
+        return {"created": False, "deleted": True, "previous": deleted}
+
+    async def undo(self, user_id: str, item: dict[str, Any], record: dict[str, Any]) -> bool:
+        await self._tags.restore(user_id, record["previous"])
         return True
 
 

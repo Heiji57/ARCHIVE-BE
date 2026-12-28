@@ -24,6 +24,18 @@ MAX_ROUNDS = 2
 MAX_OPTIONS = 5
 SCALE = (1, 5)
 _EDIT_TOOL = "propose_retro_edit"
+# 회고 얘기가 이어지는지 볼 때 — 실패한 호출도 그 얘기를 하던 것이다. 할 일·일정 조회는 다른
+# 부탁에서도 늘 쓰므로 넣지 않는다.
+_RETRO_TOOLS = {
+    "read_retro",
+    "list_retros",
+    "search_retros",
+    "get_retro_template",
+    "list_commits",
+    "ask_retro_questions",
+    "propose_retro_draft",
+    _EDIT_TOOL,
+}
 
 # 채팅 글로 건너뛰기를 말했는지 — 모델이 인용했더라도 서버가 메시지 전체를 다시 본다. "바로 써줘"
 # 처럼 보통의 부탁에도 쓰는 말은 넣지 않는다(회고는 항상 먼저 묻는다).
@@ -124,19 +136,20 @@ def _proposed(message: ChatMessage, target: tuple[str, str] | None = None) -> bo
     return False
 
 
-def open_rounds(
-    history: list[ChatMessage], date_key: str, retro_type: str, *, exists: bool
-) -> int:
+def open_rounds(history: list[ChatMessage], date_key: str, retro_type: str) -> int:
     """이 회고에 대해 **지금도 유효한** 인터뷰에서 물은 횟수. 0 이면 먼저 물어야 한다.
 
-    - 이미 있는 회고는 인터뷰 한 번에 제안 한 번 — 다시 고쳐 달라는 것은 새 부탁이라 다시 묻는다.
-    - 카드로 대답(건너뛰기 포함)했으면 유효하다. 채팅 글로 이어 갔으면 그 글이 대답인지 알 수
-      없으니, 회고 얘기가 아닌 차례가 한 번이라도 끝나면 닫는다(질문을 무시하고 다른 일을 한 뒤의 부탁).
+    - 카드로 대답(건너뛰기 포함)했으면 제안할 때까지 유효하다. 채팅 글로 이어 갔으면 그 글이
+      대답인지 알 수 없으니, 회고 얘기가 아닌 차례가 한 번이라도 끝나면 닫는다(질문을 무시하고 다른
+      일을 한 뒤의 부탁).
+    - 제안한 뒤에는 그 회고 얘기가 이어지는 동안("더 짧게") 다시 묻지 않는다. 회고가 아닌 일을
+      한 차례(다른 도구만 씀)가 끝나면 닫힌다 — 되묻거나 고마워하는 말뿐인 차례는 넘어간다. 글로 건너뛰고 받은 제안도 같다. 예약 실행처럼 묻지도 건너뛰지도 않은
+      제안은 열지 않는다.
     """
     rounds = 0
     interview_id: Any = None
-    answered = False
-    for m in history:
+    answered = proposed = False
+    for n, m in enumerate(history):
         if m.role == "user":
             reply = reply_of(m)
             answered = answered or bool(rounds and reply and reply.get("id") == interview_id)
@@ -144,7 +157,16 @@ def open_rounds(
         found = interview_of(m)
         if found is not None and _covers(found, date_key, retro_type):
             rounds, interview_id, answered = rounds + 1, found.get("id"), False
-        elif (exists and _proposed(m, (date_key, retro_type))) or not (
+            proposed = False
+        elif _proposed(m, (date_key, retro_type)):
+            # 고칠 때 한 번은 더 물을 수 있게 횟수는 1 로 되돌린다.
+            rounds, answered = int(rounds > 0 or _skipped_in_text(history[:n], m)), False
+            proposed = True
+        elif proposed:
+            used = {call.get("name") for call in m.tool_calls}
+            if used and not used & _RETRO_TOOLS:
+                rounds = 0
+        elif not (
             answered or found is not None or _proposed(m) or (m.context or {}).get("error")
         ):
             rounds = 0
@@ -153,6 +175,23 @@ def open_rounds(
 
 def _last_user(history: list[ChatMessage]) -> ChatMessage | None:
     return next((m for m in reversed(history) if m.role == "user"), None)
+
+
+def _skipped_in_text(before: list[ChatMessage], message: ChatMessage) -> bool:
+    """이 차례의 회고 제안이 건너뛰자는 말로 만들어졌는지 — 서버가 받아들인 인용을 다시 본다."""
+    return any(
+        call.get("ok") and skip_said(before, str((call.get("args") or {}).get("skip_quote") or ""))
+        for call in message.tool_calls
+    )
+
+
+def answering_card(history: list[ChatMessage]) -> bool:
+    """마지막 사용자 메시지가 대화에 있는 질문 카드의 대답(건너뛰기 포함)인지."""
+    last = _last_user(history)
+    reply = reply_of(last) if last else None
+    return reply is not None and any(
+        (interview_of(m) or {}).get("id") == reply.get("id") for m in history
+    )
 
 
 def skip_pressed(history: list[ChatMessage]) -> bool:

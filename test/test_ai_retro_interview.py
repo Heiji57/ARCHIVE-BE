@@ -12,6 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.ai.application.services.agent import AgentContext, history_messages, run_turn
+from app.ai.application.services.tools import RETRO_TURN, available
 from app.ai.domain.models.agent import ModelTurn, ToolCall
 from app.ai.domain.models.conversation import ChatMessage
 from app.ai.domain.services.retro_interview import skip_said
@@ -333,30 +334,101 @@ async def test_card_answer_keeps_the_gate_open_for_the_same_draft():
     assert len(ctx.proposals.saved) == 1
 
 
-async def test_each_edit_request_needs_its_own_interview():
-    entry = {"id": "e1", "date": "2026-12-17", "type": "daily", "title": "t",
-             "content": "## 오늘 한 일\n- 회의", "origin": "user"}
-    retros = _Retros({("2026-12-17", "daily"): entry})
+_ENTRY = {"id": "e1", "date": "2026-12-17", "type": "daily", "title": "t",
+          "content": "## 오늘 한 일\n- 회의", "origin": "user"}
+
+
+def _drafted(**args) -> ChatMessage:
+    return replace(_msg("assistant", "만들었어요"), tool_calls=[
+        {"name": "propose_retro_draft", "args": {**_draft().args, **args}, "ok": True}])
+
+
+async def _try_edit(history) -> bool:
+    """적용한 회고를 고치려 할 때 묻지 않고 제안할 수 있는지."""
+    ctx = _ctx(retros=_Retros({("2026-12-17", "daily"): _ENTRY}))
+    edit = ToolCall("propose_retro_edit", _draft().args)
+    await run_turn(ctx, history, _Model(_calls(edit), ModelTurn(text="ok")))
+    return bool(ctx.proposals.saved)
+
+
+async def test_adjusting_what_was_just_proposed_does_not_ask_again():
     _, asked = await _asked(_q())
     reply = {"id": asked.context["interview"]["id"], "answers": {"q1": "a"}, "skip": False}
-    drafted = replace(_msg("assistant", "만들었어요"), tool_calls=[
-        {"name": "propose_retro_draft", "args": _draft().args, "ok": True}])
-    history = [_msg("user"), asked, _msg("user", "답", {"retroInterview": reply}), drafted,
-               _msg("user", "테스트 얘기도 넣어줘")]
-    edit = ToolCall("propose_retro_edit", _draft().args)
-    model = _Model(_calls(edit), _calls(_ask(_q())))
-    ctx = _ctx(retros=retros)
-    out = await run_turn(ctx, history, model)
-    assert "ask the user first" in model.errors(1)[0] and ctx.proposals.saved == []
-    assert out.interview["round"] == 1  # 새 부탁이라 처음부터 센다
+    done = [_msg("user"), asked, _msg("user", "답", {"retroInterview": reply}), _drafted()]
+    edited = replace(_drafted(), tool_calls=[
+        {"name": "propose_retro_edit", "args": _draft().args, "ok": True}])
+    assert await _try_edit([*done, _msg("user", "더 짧게")])
+    assert await _try_edit([*done, _msg("user", "더 짧게"), edited, _msg("user", "한 줄 더")])
+    # 다른 얘기를 한 뒤나 새 대화에서는 다시 묻는다 — 카드로 답했던 인터뷰라도
+    def used(name, ok=True):
+        return replace(_msg("assistant", "네"), tool_calls=[{"name": name, "args": {}, "ok": ok}])
+
+    other = [_msg("user", "내일 일정?"), used("list_todos")]
+    assert not await _try_edit([*done, *other, _msg("user", "회고 더 짧게")])
+    assert not await _try_edit([_msg("user", "그 회고 더 짧게")])
+    # 되묻기만 한 차례와 고치다 실패한 차례는 아직 그 얘기다
+    for turn in (_msg("assistant", "어느 부분이요?"), used("propose_retro_edit", ok=False),
+                 used("list_commits")):
+        assert await _try_edit([*done, _msg("user", "더 짧게"), turn, _msg("user", "배운 것")])
 
 
-async def test_far_date_is_refused_before_asking_in_a_tainted_turn():
-    ctx = _ctx()
-    ctx.scan.sources.add("github")
-    model = _Model(_calls(_ask(_q(day="2026-10-01"))), ModelTurn(text="ok"))
-    out = await run_turn(ctx, [_msg("user")], model)
-    assert "30 days" in model.errors(1)[0] and out.interview is None
+async def test_adjusting_after_skipping_in_text_but_not_after_a_scheduled_draft():
+    said = _msg("user", "질문 없이 회고 써줘")
+    assert await _try_edit([said, _drafted(skip_quote="질문 없이"), _msg("user", "더 짧게")])
+    # 예약 실행은 묻지도 건너뛰지도 않았다 — 사람이 고쳐 달라면 처음으로 묻는다
+    for quote in ({}, {"skip_quote": "질문 없이"}):
+        run = [_msg("user", "매일 회고 써줘"), _drafted(**quote), _msg("user", "더 짧게")]
+        assert not await _try_edit(run)
+
+
+async def test_new_dates_mixed_with_an_adjusted_one_get_a_full_interview():
+    _, first = await _asked(_q())
+    history = [_msg("user"), first, _msg("user", "음"), _drafted(), _msg("user", "15~17일 다시")]
+    asks = _ask(*(_q(day=f"2026-12-{d}") for d in (15, 16, 17)))
+    out = await run_turn(_ctx(), history, _Model(_calls(asks)))
+    assert out.interview is not None and out.interview["round"] == 1
+
+
+async def test_editing_an_unread_external_retro_still_counts_as_external():
+    entry = {**_ENTRY, "origin": "ai_tainted"}
+    ctx = _ctx(retros=_Retros({("2026-12-17", "daily"): entry}))
+    edit = ToolCall("propose_retro_edit", {**_draft().args, "skip_quote": "질문 없이"})
+    history = [_msg("user", "질문 없이 고쳐줘")]
+    await run_turn(ctx, history, _Model(_calls(edit), ModelTurn(text="ok")))
+    assert ctx.proposals.saved[0].payload["provenance"]["confirm_required"]
+
+
+async def test_one_more_question_is_allowed_when_adjusting():
+    _, first = await _asked(_q())
+    history = [_msg("user"), first, _msg("user", "음")]
+    out = await run_turn(_ctx(), history, _Model(_calls(_ask(_q()))))
+    history += [_msg("assistant", out.text, {"interview": out.interview}), _msg("user", "몰라"),
+                _drafted(), _msg("user", "배운 점도 넣어줘")]
+    out = await run_turn(_ctx(), history, _Model(_calls(_ask(_q()))))
+    assert out.interview is not None
+
+
+async def test_old_dates_are_fine_but_far_future_is_refused_in_a_tainted_turn():
+    for day, refused in (("2026-08-01", False), ("2027-03-01", True)):
+        ctx = _ctx()
+        ctx.scan.sources.add("github")
+        turns = [_calls(_ask(_q(day=day))), ModelTurn(text="ok")]
+        model = _Model(*turns)
+        out = await run_turn(ctx, [_msg("user")], model)
+        assert (out.interview is None) is refused
+        if refused:
+            assert "30 days" in model.errors(1)[0]
+
+
+async def test_only_retro_tools_are_offered_when_answering_the_card():
+    _, asked = await _asked(_q())
+    interview = asked.context["interview"]["id"]
+    for reply, focused in (({"id": interview, "skip": True}, True), ({"id": "없음"}, False)):
+        ctx = _ctx()
+        ctx.history = [_msg("user"), asked, _msg("user", "답", {"retroInterview": reply})]
+        assert (set(available(ctx)) == RETRO_TURN) is focused
+    ctx.history = [_msg("user"), asked, _msg("user", "그건 됐고 할 일 지워줘")]
+    assert "propose_deletes" in available(ctx)
 
 
 async def test_unknown_heading_error_does_not_leak_external_text():

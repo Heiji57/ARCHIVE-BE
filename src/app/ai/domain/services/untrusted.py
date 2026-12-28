@@ -18,15 +18,20 @@
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from typing import Any
 
 # 출처 — 할 일: user(앱에서 만듦) | google(내가 만든 Google 일정) | google_invite(다른 사람이 만든
 # 초대·공유 일정) | ai_tainted(오염된 제안을 적용해 만든 할 일) ; 커밋: github(작성자 이메일은 위조할
-# 수 있어 외부로 본다) ; 회고: user | ai_tainted ; ai_derived = AI 가 커밋·일정까지 읽고 쓴
+# 수 있어 외부로 본다) ; 회고: user | ai_commit(커밋만 읽고 쓴 초안) | ai_tainted ; ai_derived = AI 가 커밋·일정까지 읽고 쓴
 # 요약·주제 정리(출처를 따로 남기지 않아 외부로 본다) ; notification = 알림 글(초대 일정 제목이
 # 섞일 수 있음) ; history = 대화 기록에 오염된 차례가 있음.
 EXTERNAL_SOURCES = frozenset(
-    {"google_invite", "github", "ai_tainted", "ai_derived", "notification", "history"}
+    {"google_invite", "github", "ai_commit", "ai_tainted", "ai_derived", "notification", "history"}
 )
+# 외부이지만 사용자의 저장소에 쓸 수 있는 사람만 심을 수 있는 출처. 이것만 읽고 만든 **회고**
+# 제안은 적용 때 따로 확인받지 않는다(`Scan.commits_only`) — 본문이 다 보이고 되돌릴 수 있는데
+# 매번 경고하면 읽지 않고 누르게 되어, 정말 위험한 제안(초대 일정)의 경고까지 무뎌진다.
+COMMIT_SOURCES = frozenset({"github", "ai_commit"})
 
 MAX_FIELD_CHARS = 300
 MAX_SCAN_CHARS = 4000  # 탐지는 앞부분만(정규식 시간 상한)
@@ -112,6 +117,8 @@ class Scan:
     sources: set[str] = field(default_factory=set)
     suspicious: int = 0  # 외부 출처에서 지시문처럼 보여 가린 필드 수
     noticed: int = 0  # 사용자 자신의 데이터에서 지시문처럼 보인 필드 수(가리지 않음 — 기록만)
+    # 대화 기록의 오염된 차례들이 읽은 출처. 알 수 없으면 "history" 를 넣는다(안전한 쪽).
+    inherited: set[str] = field(default_factory=set)
 
     @property
     def external(self) -> set[str]:
@@ -122,9 +129,28 @@ class Scan:
         """다른 사람이 쓸 수 있는 데이터를 읽었거나, 오염된 차례가 대화 기록에 있다."""
         return bool(self.external) or self.suspicious > 0
 
-    def inherit(self) -> None:
-        """대화 기록에 오염된 차례가 있다 — 그 답이 옮겨 적은 지시를 다음 차례가 따르지 못하게."""
+    @property
+    def commits_only(self) -> bool:
+        """읽은(물려받은 것 포함) 외부 데이터가 커밋뿐이고 가린 지시문이 없다."""
+        read = (self.external - {"history"}) | self.inherited
+        return self.suspicious == 0 and bool(read) and read <= COMMIT_SOURCES
+
+    def inherit(self, context: dict[str, Any]) -> None:
+        """대화 기록의 답 하나가 남긴 표시(그 메시지의 context)를 물려받는다.
+
+        직접 읽은 차례(`tainted`)면 이 차례도 오염된다 — 그 답이 옮겨 적은 지시를 따르지 못하게.
+        물려받기만 한 차례(`inheritedSources`)는 오염시키지 않지만 무엇을 물려받았는지는 잇는다 —
+        초대 일정을 옮겨 적은 답만 남고 원래 차례가 창을 벗어난 뒤 '커밋만 읽음' 이 되지 않게.
+        """
+        if not context.get("tainted"):
+            self.inherited |= set(context.get("inheritedSources") or ())
+            return
         self.sources.add("history")
+        sources = context.get("sources")
+        if context.get("flagged") == 0 and isinstance(sources, list) and sources:
+            self.inherited |= set(sources)
+        else:
+            self.inherited.add("history")
 
 
 def clean_field(text: str | None, source: str, scan: Scan, limit: int = MAX_FIELD_CHARS) -> str:

@@ -1,7 +1,8 @@
-"""회고 도구 — 읽기, 템플릿, 인터뷰(질문), 초안·수정 제안.
+"""회고 도구 — 읽기, 템플릿, 인터뷰(질문), 초안·수정·삭제 제안.
 
 회고 제안은 **항상 인터뷰를 거친다**(`_require_interview`) — 모델에게 부탁하는 규칙이 아니라 서버가
-대화 기록을 보고 확인한다. 예외는 사용자가 건너뛴 때(버튼·채팅)와 예약 실행(물어볼 사람 없음)뿐이다.
+대화 기록을 보고 확인한다(삭제는 묻지 않는다).
+예외는 사용자가 건너뛴 때(버튼·채팅)와 예약 실행(물어볼 사람 없음)뿐이다.
 """
 
 from datetime import date, timedelta
@@ -16,9 +17,11 @@ from app.ai.application.services.tools.base import (
     Tool,
     ToolError,
     capped,
-    check_cap,
+    check_retro_cap,
     check_shift,
     date_arg,
+    items_arg,
+    proposal_schema,
     range_arg,
     save_proposal,
 )
@@ -48,6 +51,13 @@ _BROKEN_TAG = "a section body is too long or has an unclosed HTML tag — send p
 
 _TYPE = {"type": "string", "enum": list(interview.RETRO_TYPES)}
 _ONE = {"type": "object", "properties": {"date": DATE, "type": _TYPE}, "required": ["date", "type"]}
+
+
+def _check_new_date(ctx: AgentContext, day: date) -> None:
+    """오염된 차례에서 먼 **앞날**의 회고는 거절한다. 지난 날은 괜찮다 — 비어 있는 날에만 만들고,
+    오래된 날의 회고를 커밋으로 쓰는 것이 본 용도다."""
+    if day > ctx.today:
+        check_shift(ctx, ctx.today, day)
 
 
 def _source(r: dict[str, Any]) -> str:
@@ -219,17 +229,17 @@ async def _ask_retro_questions(ctx: AgentContext, args: dict[str, Any]) -> dict[
         raise ToolError(f"at most {interview.MAX_RETROS} retrospectives at once")
     questions.sort(key=lambda q: targets.index((q["date"], q["type"])))
     retros = []
-    asked = 0
+    rounds = []
     for day_key, retro_type in targets:
         exists = await ctx.retros.find(ctx.user_id, day_key, retro_type) is not None
         if not exists:
             # 초안에서 거절될 날짜는 묻기 전에 — 사용자가 다 답한 뒤에 못 만든다고 하지 않게.
-            check_shift(ctx, ctx.today, date.fromisoformat(day_key))
-        asked = max(
-            asked, interview.open_rounds(ctx.history, day_key, retro_type, exists=exists)
-        )
+            _check_new_date(ctx, date.fromisoformat(day_key))
+        rounds.append(interview.open_rounds(ctx.history, day_key, retro_type))
         retros.append({"date": day_key, "type": retro_type, "mode": "edit" if exists else "create"})
-    if asked >= interview.MAX_ROUNDS:
+    # 처음 묻는 회고가 하나라도 있으면 새 인터뷰다 — 앞서 물은 날이 섞여도 추가 질문 한도를 쓰지 않는다.
+    asked = min(rounds)
+    if max(rounds) >= interview.MAX_ROUNDS:
         raise ToolError("already asked enough — propose now with what you know")
     if asked and len(questions) > interview.MAX_FOLLOW_UP:
         raise ToolError(f"a follow-up may have at most {interview.MAX_FOLLOW_UP} questions")
@@ -249,12 +259,12 @@ async def _ask_retro_questions(ctx: AgentContext, args: dict[str, Any]) -> dict[
 
 
 def _require_interview(
-    ctx: AgentContext, day: date, retro_type: str, args: dict[str, Any], *, exists: bool
+    ctx: AgentContext, day: date, retro_type: str, args: dict[str, Any]
 ) -> None:
     if (
         ctx.unattended  # 물어볼 사람이 없다
         or interview.skip_pressed(ctx.history)
-        or interview.open_rounds(ctx.history, day.isoformat(), retro_type, exists=exists)
+        or interview.open_rounds(ctx.history, day.isoformat(), retro_type)
         or interview.skip_said(ctx.history, str(args.get("skip_quote") or ""))
     ):
         return
@@ -300,13 +310,13 @@ def _unknown(ctx: AgentContext, e: UnknownHeadingError, source: str) -> ToolErro
 
 async def _propose_retro_draft(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
     # 오염된 차례(외부 데이터를 읽음·물려받음·예약 실행)도 초안을 만들 수 있다. 대신 다른 제안처럼
-    # 차례 전체 한도 안이고, 제안은 provenance.tainted 라 적용에 사용자 확인이 필요하며, 적용해 만든
-    # 회고는 출처 `ai_tainted` 로 남아 이후 차례가 '내 글' 로 읽지 않는다(세탁 방지).
-    check_cap(ctx, 1)
+    # 차례 전체 한도 안이고, 제안은 provenance.tainted 라 적용에 확인이 필요하며(커밋만 읽었으면
+    # 빼 준다), 적용해 만든 회고는 출처가 남아 이후 차례가 '내 글' 로 읽지 않는다(세탁 방지).
+    check_retro_cap(ctx)
     day, retro_type = _target(ctx, args)
-    check_shift(ctx, ctx.today, day)
+    _check_new_date(ctx, day)
     exists = await ctx.retros.find(ctx.user_id, day.isoformat(), retro_type) is not None
-    _require_interview(ctx, day, retro_type, args, exists=exists)
+    _require_interview(ctx, day, retro_type, args)
     if exists:
         raise ToolError(
             f"a {retro_type} retrospective already exists for {day.isoformat()} — read it with "
@@ -331,14 +341,16 @@ async def _propose_retro_draft(ctx: AgentContext, args: dict[str, Any]) -> dict[
 
 
 async def _propose_retro_edit(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
-    check_cap(ctx, 1)
+    check_retro_cap(ctx)
     day, retro_type = _target(ctx, args)
-    _require_interview(ctx, day, retro_type, args, exists=True)
+    _require_interview(ctx, day, retro_type, args)
     found = await ctx.retros.find(ctx.user_id, day.isoformat(), retro_type)
     if found is None or not _visible(ctx, [found]):
         raise ToolError(
             f"no {retro_type} retrospective for {day.isoformat()} — use propose_retro_draft"
         )
+    # 모델이 읽지 않고 고치더라도 외부 데이터로 만든 회고면 그 출처를 따른다.
+    ctx.scan.sources.add(_source(found))
     before = found["content"]
     if len(before) > MAX_BODY_CHARS:
         raise ToolError("this retrospective is too long to edit here — tell the user")
@@ -363,6 +375,36 @@ async def _propose_retro_edit(ctx: AgentContext, args: dict[str, Any]) -> dict[s
         "clash": [],
     }
     return await save_proposal(ctx, "retro_edit", args.get("summary"), [item])
+
+
+async def _propose_retro_deletes(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
+    items: list[dict[str, Any]] = []
+    for n, raw in enumerate(items_arg(ctx, args), start=1):
+        retro_id = str(raw.get("retro_id") or "")
+        found = await ctx.retros.get(ctx.user_id, retro_id)
+        if found is None:
+            raise ToolError(
+                f"unknown retrospective {retro_id!r} — use ids from list_retros. AI summaries "
+                "cannot be deleted"
+            )
+        if any(i["entryId"] == retro_id for i in items):
+            raise ToolError(f"{retro_id} appears twice")
+        items.append(
+            {
+                "key": f"i{n}",
+                "todoId": None,
+                "entryId": retro_id,
+                "title": found.get("title") or found["date"],
+                "before": {
+                    "date_key": found["date"],
+                    "retro_type": found["type"],
+                    "content": found["content"],
+                },
+                "after": None,
+                "clash": [],
+            }
+        )
+    return await save_proposal(ctx, "retro_delete", args.get("summary"), items)
 
 
 _WRITING = (
@@ -515,12 +557,27 @@ TOOLS = [
         ToolSpec(
             "propose_retro_edit",
             "Propose changes to an EXISTING retrospective. Call read_retro and ask_retro_questions "
-            "first. Send only the sections that change, each with its full new body (keep what the "
-            f"user wrote unless they asked to change it); the rest stays untouched. {_WRITING}"
+            "first (no questions when adjusting the one you just proposed). Send only the sections "
+            "that change, each with its full new body (keep what the user wrote unless they asked "
+            f"to change it); the rest stays untouched. {_WRITING}"
             "If the text has no headings, send one section with an empty heading and all text.",
             _proposal(_SECTIONS),
         ),
         _propose_retro_edit,
         ("retro",),
+    ),
+    Tool(
+        ToolSpec(
+            "propose_retro_deletes",
+            "Propose moving retrospectives to the trash (restorable for 30 days). Only when the "
+            "user asked to delete. No questions needed.",
+            proposal_schema(
+                {"retro_id": {"type": "string", "description": "id from list/search_retros"}},
+                ["retro_id"],
+            ),
+        ),
+        _propose_retro_deletes,
+        ("retro",),
+        unattended=False,
     ),
 ]

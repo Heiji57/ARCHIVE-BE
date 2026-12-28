@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import Select, delete, func, select, update
+from sqlalchemy import Select, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.retrospective.domain.exceptions.exceptions import JournalEntryAlreadyExistsException
@@ -322,13 +322,20 @@ class JournalEntryRepository(IJournalEntryRepository):
         return list(result.scalars())
 
     async def set_external_origin(self, entry_id: str, user_id: str, origin: str) -> None:
-        """출처가 비어 있을 때만 채운다 — 이미 있는 출처를 바꾸거나 지우지 않는다."""
+        """출처가 비어 있을 때만 채운다 — 이미 있는 출처를 바꾸거나 지우지 않는다.
+        예외: ai_commit → ai_tainted (신뢰를 낮추는 쪽으로만)."""
+        current = JournalEntryModel.external_origin
+        replaceable = (
+            or_(current.is_(None), current == "ai_commit")
+            if origin == "ai_tainted"
+            else current.is_(None)
+        )
         await self._session.execute(
             update(JournalEntryModel)
             .where(
                 JournalEntryModel.id == entry_id,
                 JournalEntryModel.user_id == user_id,
-                JournalEntryModel.external_origin.is_(None),
+                replaceable,
             )
             .values(external_origin=origin)
         )

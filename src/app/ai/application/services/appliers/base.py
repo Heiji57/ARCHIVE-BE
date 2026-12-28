@@ -15,7 +15,8 @@ class ProposalApplier(Protocol):
         self, user_id: str, proposal: Proposal, item: dict[str, Any], origin: str | None
     ) -> dict[str, Any]:
         """항목 하나를 적용하고 되돌리기에 필요한 기록을 돌려준다. origin 은 오염된 제안이면
-        `ai_tainted` — 만들거나 고친 글에 남겨 다음 차례가 '사용자가 쓴 데이터' 로 읽지 않게."""
+        `ai_tainted`(커밋만 읽은 회고는 `ai_commit`)
+        — 만들거나 고친 글에 남겨 다음 차례가 '사용자가 쓴 데이터' 로 읽지 않게."""
         ...
 
     async def undo(self, user_id: str, item: dict[str, Any], record: dict[str, Any]) -> bool:

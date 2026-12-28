@@ -5,7 +5,7 @@
 - 적용 전, 제안이 본 값(before)과 지금 값이 다르면 409 AI_PROPOSAL_STALE(그사이 사용자가 고침).
 되돌리기는 적용한 것만 — 만든 할 일은 지우고, 바꾼 할 일은 이전 값으로. 적용 뒤 사용자가
 또 고쳤으면 그 항목은 건드리지 않고 `skipped` 로 알려 준다. 되돌릴 수 없는 제안(GitHub 로 보내기,
-태그 합치기)은 409 AI_PROPOSAL_STATE_INVALID.
+태그 합치기, AI 요약 만들기)은 409 AI_PROPOSAL_STATE_INVALID.
 """
 
 from dataclasses import dataclass, replace
@@ -75,7 +75,7 @@ class ProposalsUseCase:
         if proposal.status != "pending":
             raise AiProposalStateInvalidException(f"Proposal is {proposal.status}.")
         provenance = proposal_provenance(proposal)
-        if provenance["tainted"] and not confirm_untrusted:
+        if provenance["confirmRequired"] and not confirm_untrusted:
             # 프롬프트 주입으로 만든 제안일 수 있다 — 화면이 경고를 보여 주고 사용자가 다시 확인해야.
             raise AiProposalConfirmRequiredException(
                 "This proposal was made after reading data written by others.",
@@ -100,8 +100,11 @@ class ProposalsUseCase:
             raise AiProposalStaleException("Data changed since the proposal.", details=stale)
 
         # 오염된 제안으로 만든 할 일·회고는 출처를 남긴다 — 다음 차례에 '사용자가 쓴 데이터' 로
-        # 세탁되지 않게.
-        origin = "ai_tainted" if provenance["tainted"] else None
+        # 세탁되지 않게. 확인이 필요 없는 것은 커밋만 읽은 회고뿐이라 그렇게 남긴다 — 다음 날 그
+        # 회고를 읽어도 커밋을 읽은 것과 같게.
+        origin = None
+        if provenance["tainted"]:
+            origin = "ai_tainted" if provenance["confirmRequired"] else "ai_commit"
         applied = {i["key"]: await applier.apply(user_id, proposal, i, origin) for i in items}
 
         now = datetime.now(UTC)

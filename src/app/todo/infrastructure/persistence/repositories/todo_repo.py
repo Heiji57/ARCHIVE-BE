@@ -1037,6 +1037,25 @@ class TodoRepository(ITodoRepository):
             changed.append(todo_id)
         return changed
 
+    async def add_tag(
+        self, user_id: str, name: str, todo_ids: list[str], max_tags: int
+    ) -> list[str]:
+        if not todo_ids:
+            return []
+        result = await self._session.execute(
+            update(TodoModel)
+            .where(
+                TodoModel.user_id == user_id,
+                TodoModel.id.in_(todo_ids),
+                ~TodoModel.tags.contains([name]),
+                func.cardinality(TodoModel.tags) < max_tags,
+            )
+            .values(tags=func.array_append(TodoModel.tags, name))
+            .returning(TodoModel.id)
+            .execution_options(synchronize_session=False, **INCLUDE_DELETED)
+        )
+        return list(result.scalars().all())
+
     async def search_tags(self, user_id: str, query: str, limit: int) -> list[str]:
         tsquery = _prefix_tsquery(query)
         if tsquery is None:

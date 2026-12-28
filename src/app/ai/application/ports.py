@@ -88,7 +88,8 @@ class CommitPort(Protocol):
 
 class RetroPort(Protocol):
     async def search(self, user_id: str, query: str, limit: int) -> list[dict[str, Any]]:
-        """회고 검색 [{id, date, type, title, excerpt, origin}] — origin 은 user | ai_tainted."""
+        """회고 검색 [{id, date, type, title, excerpt, origin}].
+        origin 은 user | ai_commit | ai_tainted."""
         ...
 
     async def list_range(self, user_id: str, start: date, end: date) -> list[dict[str, Any]]:
@@ -118,14 +119,21 @@ class RetroPort(Protocol):
         retro_type: str = "daily",
     ) -> str:
         """그날 회고를 만든다(POST /entries 규칙). 새 id. 이미 있으면 그 규칙의 오류.
-        origin(`ai_tainted`)을 주면 회고에 출처로 남긴다 — 이후 차례가 '내 글' 로 읽지 않게."""
+        origin(`ai_tainted`·`ai_commit`)을 주면 회고에 출처로 남긴다.
+        이후 차례가 '내 글' 로 읽지 않게."""
         ...
 
     async def get(self, user_id: str, entry_id: str) -> dict[str, Any] | None:
         """`find` 와 같은 모양 또는 없으면 None."""
         ...
 
-    async def delete(self, user_id: str, entry_id: str) -> None: ...
+    async def delete(self, user_id: str, entry_id: str) -> None:
+        """휴지통으로(DELETE /entries/{id} 규칙)."""
+        ...
+
+    async def restore(self, user_id: str, entry_id: str) -> bool:
+        """휴지통에서 되살린다. 휴지통에 없거나 그 날짜에 새 회고가 생겼으면 False."""
+        ...
 
 
 class TagPort(Protocol):
@@ -135,6 +143,14 @@ class TagPort(Protocol):
 
     async def rename(self, user_id: str, name: str, new_name: str) -> None:
         """PATCH /todos/tags/{name} 규칙 — new_name 이 이미 있으면 합쳐진다."""
+        ...
+
+    async def delete(self, user_id: str, name: str) -> dict[str, Any]:
+        """모든 할 일에서 뺀다(DELETE /todos/tags/{name} 규칙). `restore` 에 넘길 기록."""
+        ...
+
+    async def restore(self, user_id: str, deleted: dict[str, Any]) -> None:
+        """`delete` 가 돌려준 기록으로 태그·색·순서를 되살린다."""
         ...
 
 
@@ -166,6 +182,17 @@ class SummaryPort(Protocol):
         ...
 
     async def get(self, user_id: str, summary_id: str) -> dict[str, Any] | None: ...
+
+    async def plan(self, user_id: str, summary_type: str, day: date) -> dict[str, Any]:
+        """day 가 든 기간의 요약을 만들면 어떻게 되는지 — {from, to, current, busy, used, limit,
+        retry_after_seconds}. current = 이미 완성된 요약 {id, text, edited} 또는 None, busy = 지금
+        만드는 중. used/limit 은 최근 7일 생성 횟수."""
+        ...
+
+    async def generate(self, user_id: str, summary_type: str, day: date, force: bool) -> str:
+        """요약 생성을 시작한다(POST /summaries/generate 규칙·한도). 요약 id.
+        force 면 완성된 요약도 다시 만든다. 완료는 요약 화면의 SSE 로 알린다."""
+        ...
 
 
 class TopicPort(Protocol):

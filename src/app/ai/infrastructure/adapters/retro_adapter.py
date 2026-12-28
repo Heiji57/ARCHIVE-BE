@@ -6,6 +6,7 @@ from typing import Any
 from app.retrospective.application.dtos.commands import CreateEntryCommand, UpsertEntryCommand
 from app.retrospective.application.use_cases.create_entry import CreateEntryUseCase
 from app.retrospective.application.use_cases.delete_entry import DeleteEntryUseCase
+from app.retrospective.application.use_cases.entry_trash import EntryTrashUseCase
 from app.retrospective.application.use_cases.upsert_entry import UpsertEntryUseCase
 from app.retrospective.domain.constants.retro_template_defaults import DEFAULT_CONTENT
 from app.retrospective.domain.exceptions.exceptions import JournalEntryNotFoundException
@@ -42,6 +43,7 @@ class RetroAdapter:
         upsert_uc: UpsertEntryUseCase,
         template_repo: IRetroTemplateRepository,
         settings_repo: IUserSettingsRepository,
+        trash: EntryTrashUseCase,
     ) -> None:
         self._entries = entry_repo
         self._create = create_uc
@@ -50,6 +52,7 @@ class RetroAdapter:
         self._upsert = upsert_uc
         self._templates = template_repo
         self._settings = settings_repo
+        self._trash = trash
 
     async def search(self, user_id: str, query: str, limit: int) -> list[dict[str, Any]]:
         entries, _ = await self._entries.find_by_full_text(user_id, query, page=1, size=limit)
@@ -158,3 +161,11 @@ class RetroAdapter:
     async def delete(self, user_id: str, entry_id: str) -> None:
         # 일반 삭제와 같이 휴지통으로 — 청크는 남긴다(매칭에서만 빠지고, 되살리면 그대로 쓰인다).
         await self._delete.execute(entry_id=entry_id, user_id=user_id)
+
+    async def restore(self, user_id: str, entry_id: str) -> bool:
+        trashed = next((e for e in await self._trash.list(user_id) if e.id == entry_id), None)
+        if trashed is None or await self._entries.find_by_date_key(
+            user_id, trashed.date_key, trashed.retro_type.value
+        ):
+            return False
+        return await self._trash.restore(user_id, entry_id) is not None

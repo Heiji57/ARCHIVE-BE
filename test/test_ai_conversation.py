@@ -40,6 +40,7 @@ from app.ai.infrastructure.persistence.repositories.suggestion_repo import AiUsa
 from app.calendars.infrastructure.persistence.repositories.calendar_repo import CalendarRepository
 from app.retrospective.application.use_cases.create_entry import CreateEntryUseCase
 from app.retrospective.application.use_cases.delete_entry import DeleteEntryUseCase
+from app.retrospective.application.use_cases.entry_trash import EntryTrashUseCase
 from app.retrospective.application.use_cases.upsert_entry import UpsertEntryUseCase
 from app.retrospective.infrastructure.persistence.repositories.journal_entry_repo import (
     JournalEntryRepository,
@@ -56,7 +57,10 @@ from app.todo.application.use_cases.create_todo import CreateTodoUseCase
 from app.todo.application.use_cases.delete_todo import DeleteTodoUseCase
 from app.todo.application.use_cases.update_todo import UpdateTodoUseCase
 from app.todo.infrastructure.persistence.repositories.todo_repo import TodoRepository
-from app.topic.infrastructure.persistence.repositories.chunk_repo import TodoEmbeddingRepository
+from app.topic.infrastructure.persistence.repositories.chunk_repo import (
+    EntryChunkRepository,
+    TodoEmbeddingRepository,
+)
 from app.user.infrastructure.persistence.repositories.user_repo import UserRepository
 
 _USER = "usr_redesign_chat"
@@ -155,6 +159,7 @@ def _retro_port(s) -> RetroAdapter:
         UpsertEntryUseCase(entries, UserSettingsRepository(s)),
         RetroTemplateRepository(s),
         UserSettingsRepository(s),
+        EntryTrashUseCase(entries, EntryChunkRepository(s)),
     )
 
 

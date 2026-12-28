@@ -17,6 +17,7 @@ from app.ai.application.services.tools import (
 )
 from app.ai.application.services.tools.base import Tool, ToolError
 from app.ai.domain.models.agent import ToolCall
+from app.ai.domain.services.retro_interview import answering_card
 
 REGISTRY: dict[str, Tool] = {
     tool.spec.name: tool
@@ -36,14 +37,34 @@ REGISTRY: dict[str, Tool] = {
 }
 
 
+# 질문 카드에 답한 차례에 필요한 도구 — 할 일이 회고 쓰기로 정해져 있다. 도구 설명은 모델을
+# 부를 때마다 다시 보내므로 줄이면 토큰이 덜 들고, 엉뚱한 도구를 고를 일도 없다.
+RETRO_TURN = frozenset(
+    {
+        "list_todos",
+        "search_todos",
+        "list_events",
+        "list_commits",
+        "list_retros",
+        "read_retro",
+        "get_retro_template",
+        "ask_retro_questions",
+        "propose_retro_draft",
+        "propose_retro_edit",
+    }
+)
+
+
 def available(ctx: AgentContext) -> dict[str, Tool]:
-    """이 차례에 모델에게 넘기는 도구 — 켠 출처, 붙어 있는 모듈, 예약 실행 여부."""
+    """이 차례에 모델에게 넘기는 도구 — 켠 출처, 붙은 모듈, 예약 실행인지, 카드에 답했는지."""
+    focused = answering_card(ctx.history)
     return {
         name: tool
         for name, tool in REGISTRY.items()
         if set(tool.sources) <= ctx.enabled_sources
         and (tool.unattended or not ctx.unattended)
         and (tool.port is None or getattr(ctx.workspace, tool.port) is not None)
+        and (not focused or name in RETRO_TURN)
     }
 
 

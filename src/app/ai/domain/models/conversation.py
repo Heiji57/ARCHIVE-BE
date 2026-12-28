@@ -11,9 +11,12 @@ ProposalKind = Literal[
     "todo_delete",  # 할 일을 휴지통으로
     "retro_draft",  # 새 회고(일간·주간)
     "retro_edit",  # 있는 회고의 섹션 고치기
+    "retro_delete",  # 회고를 휴지통으로
     "tag_rename",  # 태그 이름 바꾸기·합치기
+    "tag_delete",  # 모든 할 일에서 태그 빼기
     "folder_move",  # 회고를 폴더로
     "retro_push",  # 회고를 GitHub 로(되돌릴 수 없음)
+    "summary_generate",  # AI 요약 만들기·다시 만들기(되돌릴 수 없음)
 ]
 ProposalStatus = Literal["pending", "applied", "dismissed", "undone"]
 
