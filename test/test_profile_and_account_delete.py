@@ -202,9 +202,17 @@ class _Marker:
         self.marked.append(user_id)
 
 
+class _Chat:
+    def __init__(self) -> None:
+        self.deleted: list[str] = []
+
+    async def delete_all_for_user(self, user_id):
+        self.deleted.append(user_id)
+
+
 def _delete_uc(users):
-    parts = SimpleNamespace(oauth=_OAuth(), cal=_Cal())
-    uc = DeleteAccountUseCase(users, parts.oauth, parts.cal)  # type: ignore[arg-type]
+    parts = SimpleNamespace(oauth=_OAuth(), cal=_Cal(), chat=_Chat())
+    uc = DeleteAccountUseCase(users, parts.oauth, parts.cal, parts.chat)  # type: ignore[arg-type]
     return uc, parts
 
 

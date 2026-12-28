@@ -23,7 +23,7 @@ from app.ai.application.services.tools.base import (
 )
 from app.ai.domain.models.agent import ToolSpec
 from app.ai.domain.models.snapshots import TodoSnapshot
-from app.ai.domain.services.untrusted import EXTERNAL_SOURCES, clean_field, clean_output
+from app.ai.domain.services.untrusted import clean_field, clean_output
 
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 _SEARCH_LIMIT = 30
@@ -59,7 +59,7 @@ def _visible(ctx: AgentContext, todos: list[TodoSnapshot]) -> list[TodoSnapshot]
     """예약 실행은 다른 사람이 쓴 할 일(초대 일정)을 모델에 넘기지 않는다."""
     if not ctx.unattended:
         return todos
-    return [t for t in todos if t.origin not in EXTERNAL_SOURCES]
+    return [t for t in todos if t.origin not in ctx.hidden_origins]
 
 
 async def _list_todos(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:

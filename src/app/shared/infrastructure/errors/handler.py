@@ -293,6 +293,13 @@ _STATUS_MAP: dict[str, int] = {
     AIQuotaExceededException.code: 503,  # 우리 쪽 쿼터 소진 — 클라이언트 rate limit(429) 아님
     AIRequestRejectedException.code: 502,
     AIEmptyResponseException.code: 502,
+    # ── Chat(메신저 연결) ──
+    "CHAT_PROVIDER_UNAVAILABLE": 503,
+    "CHAT_NOT_CONNECTED": 404,
+    "CHAT_ACCOUNT_ALREADY_LINKED": 409,
+    "CHAT_OAUTH_FAILED": 502,
+    "CHAT_DELIVERY_BLOCKED": 409,
+    "CHAT_SEND_RATE_LIMITED": 429,
 }
 
 # v1 하위호환 — 세분화 이전에 같은 상황에서 내보내던 코드. v1 경로(와 v1 으로 시작한 OAuth

@@ -55,6 +55,7 @@ from app.auth.infrastructure.persistence.repositories.oauth_connection_repo impo
 )
 from app.auth.infrastructure.storage.avatar_storage import make_avatar_storage
 from app.calendars.domain.repositories.repository import ICalendarRepository
+from app.chat.domain.repositories.repository import IChatRepository
 from app.github.application.use_cases.get_commits_by_date import GetCommitsByDateUseCase
 from app.github.application.use_cases.get_connection_status import GetConnectionStatusUseCase
 from app.github.application.use_cases.link_repository import LinkRepositoryUseCase
@@ -234,9 +235,9 @@ from app.todo.application.use_cases.get_todos_by_range import GetTodosByRangeUse
 from app.todo.application.use_cases.get_todos_filtered import GetTodosFilteredUseCase
 from app.todo.application.use_cases.manage_tags import (
     DeleteTagUseCase,
-    RestoreTagUseCase,
     ListTagsUseCase,
     ReorderTagsUseCase,
+    RestoreTagUseCase,
     UpdateTagUseCase,
 )
 from app.todo.application.use_cases.remove_calendar_link import RemoveCalendarLinkUseCase
@@ -713,8 +714,9 @@ class RequestProvider(Provider):
         user_repo: IUserRepository,
         oauth_repo: IOAuthConnectionRepository,
         calendar_repo: IGoogleCalendarConnectionRepository,
+        chat_repo: IChatRepository,
     ) -> DeleteAccountUseCase:
-        return DeleteAccountUseCase(user_repo, oauth_repo, calendar_repo)
+        return DeleteAccountUseCase(user_repo, oauth_repo, calendar_repo, chat_repo)
 
     @provide
     def initiate_oauth_use_case(

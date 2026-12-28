@@ -44,6 +44,9 @@ _TASK_ROUTES = {
     "worker.dispatch_day_end_reminders": {"queue": "default"},
     "worker.flush_quiet_notifications": {"queue": "default"},
     "worker.send_weekly_email": {"queue": "default"},
+    "worker.dispatch_chat_ticks": {"queue": "default"},
+    "worker.deliver_chat_retro": {"queue": "ai_tasks"},
+    "worker.purge_chat_records": {"queue": "default"},
 }
 
 
@@ -120,6 +123,15 @@ def create_celery_app() -> Celery:
                 "task": "worker.purge_ai_conversations",
                 "schedule": crontab(minute=30, hour=3),  # UTC 03:30
             },
+            "chat-ticks-every-minute": {
+                "task": "worker.dispatch_chat_ticks",
+                "schedule": crontab(),  # 매분
+                "options": {"expires": 55},  # 밀린 tick 은 버린다 — 다음 분이 다시 본다
+            },
+            "purge-chat-records-daily": {
+                "task": "worker.purge_chat_records",
+                "schedule": crontab(minute=10, hour=4),  # UTC 04:10
+            },
             "weekly-email-hourly": {
                 "task": "worker.send_weekly_email",
                 "schedule": crontab(minute=5),  # 매시 5분 — 요약 dispatcher(정각)와 엇갈리게
@@ -140,6 +152,7 @@ def create_celery_app() -> Celery:
             "app.worker.tasks.purge_trash",
             "app.worker.tasks.account_cleanup",
             "app.worker.tasks.exports",
+            "app.worker.tasks.chat",
         ]
     )
     return app

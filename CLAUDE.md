@@ -93,6 +93,7 @@ Clean Architecture 패턴 적용: `Domain → Application → Infrastructure →
 | AI | `GET /ai/suggestions?date=`, `POST /ai/suggestions/{id}/apply|undo|dismiss` (규칙 기반 추천 + 행동 학습), `GET /ai/usage` (사용량 + 추천 효과), `DELETE /ai/learning` (학습 기록 지우기) |
 | AI 대화 | `GET/POST /ai/conversations`, `DELETE /ai/conversations/{id}`, `GET/POST /ai/conversations/{id}/messages`, `GET /ai/conversations/{id}/stream` (SSE), `GET /ai/proposals/{id}`, `POST /ai/proposals/{id}/apply|undo|dismiss` |
 | AI 설정 | `GET/PATCH /ai/settings`, `GET/POST /ai/memories`, `DELETE /ai/memories/{id}`, `GET/POST /ai/schedules`, `PATCH/DELETE /ai/schedules/{id}` |
+| Chat (메신저) | `GET /chat/connections`, `POST /chat/{provider}/connect/init`, `GET /chat/{provider}/callback`, `PATCH/DELETE /chat/{provider}`, `POST /chat/{provider}/send-now`, `POST /chat/discord/interactions` (Ed25519 서명) |
 | Entry | `GET/POST /entries`, `GET /entries/paginated`, `GET/PUT/DELETE /entries/{id}`, `PATCH /entries/{id}/folder` |
 | Trash | `GET /trash?kind=`, `POST /trash/{kind}/{id}/restore`, `DELETE /trash/{kind}/{id}`, `DELETE /trash` (`data` 모듈 — 할 일·회고 휴지통) |
 | Export | `POST /exports`(202), `GET /exports/{id}`, `GET /exports/{id}/download?token=` (`data` 모듈 — zip, 서명 URL) |
@@ -123,7 +124,7 @@ Clean Architecture 패턴 적용: `Domain → Application → Infrastructure →
 
 ## Key Conventions
 
-범용 컨벤션만 여기 남긴다. 모듈별(도메인 정책) 컨벤션은 각 모듈 디렉토리의 `CLAUDE.md`로 이관됐다 — 해당 모듈 작업 시에만 자동 로드된다: `src/app/todo/CLAUDE.md`, `src/app/retrospective/CLAUDE.md`, `src/app/topic/CLAUDE.md`, `src/app/auth/CLAUDE.md`, `src/app/settings/CLAUDE.md`, `src/app/github/CLAUDE.md`, `src/app/search/CLAUDE.md`, `src/app/notification/CLAUDE.md`, `src/app/calendars/CLAUDE.md`, `src/app/ai/CLAUDE.md`, `src/app/data/CLAUDE.md`.
+범용 컨벤션만 여기 남긴다. 모듈별(도메인 정책) 컨벤션은 각 모듈 디렉토리의 `CLAUDE.md`로 이관됐다 — 해당 모듈 작업 시에만 자동 로드된다: `src/app/todo/CLAUDE.md`, `src/app/retrospective/CLAUDE.md`, `src/app/topic/CLAUDE.md`, `src/app/auth/CLAUDE.md`, `src/app/settings/CLAUDE.md`, `src/app/github/CLAUDE.md`, `src/app/search/CLAUDE.md`, `src/app/notification/CLAUDE.md`, `src/app/calendars/CLAUDE.md`, `src/app/ai/CLAUDE.md`, `src/app/data/CLAUDE.md`, `src/app/chat/CLAUDE.md`.
 
 - **DI 등록**: 신규 리포지터리/유스케이스는 그 클래스가 속한 도메인 모듈의 `{module}/infrastructure/container/providers.py`에 `@provide`로 등록(예: `todo` 리포지터리/유스케이스는 `todo/infrastructure/container/providers.py`의 `TodoProvider`). 신규 모듈이면 `main.py`의 `make_async_container()` 호출부에 그 Provider 인스턴스를 추가한다. `shared/infrastructure/container/providers.py`(`SharedProvider`)는 DB 세션 등 특정 도메인에 속하지 않는 공용 인프라 전용 — 도메인 리포지터리/유스케이스를 여기 넣지 않는다. Scope는 각 Provider 클래스의 기본값(대개 `Scope.REQUEST`)을 따르되, 캐시/API 클라이언트처럼 앱 전체에서 싱글턴이어야 하는 것은 메서드 단위 `@provide(scope=Scope.APP)`로 오버라이드한다.
 - **라우터 등록**: `main.py`의 `create_app()`에 `app.include_router()` 추가
@@ -169,7 +170,7 @@ celery -A app.worker.celery_app worker --beat -Q default --schedule=/tmp/celeryb
 celery -A app.worker.celery_app worker -Q calendar --concurrency=3 --loglevel=info
 ```
 
-> **큐 분리**: `ai_tasks` = AI 요약 task (`worker.generate_summary`, priority=9) + 주제 정리 + AI 대화 차례(`worker.run_ai_turn`), `default` = 스케줄 dispatcher (`worker.dispatch_summaries_for_tz` + `worker.sync_all_calendars` beat 발사 + 예약 알림 `dispatch_due_reminders`/`dispatch_day_end_reminders`/`flush_quiet_notifications`(5분), `send_weekly_email`(매시 5분), AI 예약 `dispatch_ai_schedules`(5분)·`purge_ai_conversations`(하루)·`purge_trash`·`purge_exports`·`purge_deleted_accounts`(하루), 계정 삭제 뒤 `finish_account_deletion`·`revoke_account_tokens`, 내보내기 `build_export`), `calendar` = 캘린더 백그라운드 동기화 (`worker.sync_all_calendars` dispatcher + `worker.sync_user_calendar` fan-out). worker 를 `-Q` 없이 띄우면 `task_default_queue=default` 만 소비해 요약 task 가 영원히 처리되지 않으니 **`ai_tasks` 를 반드시 포함**한다. 마찬가지로 **`calendar` 큐를 소비하는 worker 가 없으면 백그라운드 캘린더 sync 가 영원히 처리되지 않는다.** docker-compose 는 `worker-ai`(ai_tasks) / `worker-beat`(default+beat) / `worker-calendar`(calendar) 세 컨테이너로 분리되어 있다. 캘린더 sync 는 시간에 민감한 요약 dispatcher 와 무거운 AI 요약 양쪽에서 격리된다.
+> **큐 분리**: `ai_tasks` = AI 요약 task (`worker.generate_summary`, priority=9) + 주제 정리 + AI 대화 차례(`worker.run_ai_turn`) + 메신저 회고 알림(`worker.deliver_chat_retro`), `default` = 스케줄 dispatcher (`worker.dispatch_summaries_for_tz` + `worker.sync_all_calendars` beat 발사 + 메신저 알림 `dispatch_chat_ticks`(1분)·`purge_chat_records`(하루) + 예약 알림 `dispatch_due_reminders`/`dispatch_day_end_reminders`/`flush_quiet_notifications`(5분), `send_weekly_email`(매시 5분), AI 예약 `dispatch_ai_schedules`(5분)·`purge_ai_conversations`(하루)·`purge_trash`·`purge_exports`·`purge_deleted_accounts`(하루), 계정 삭제 뒤 `finish_account_deletion`·`revoke_account_tokens`, 내보내기 `build_export`), `calendar` = 캘린더 백그라운드 동기화 (`worker.sync_all_calendars` dispatcher + `worker.sync_user_calendar` fan-out). worker 를 `-Q` 없이 띄우면 `task_default_queue=default` 만 소비해 요약 task 가 영원히 처리되지 않으니 **`ai_tasks` 를 반드시 포함**한다. 마찬가지로 **`calendar` 큐를 소비하는 worker 가 없으면 백그라운드 캘린더 sync 가 영원히 처리되지 않는다.** docker-compose 는 `worker-ai`(ai_tasks) / `worker-beat`(default+beat) / `worker-calendar`(calendar) 세 컨테이너로 분리되어 있다. 캘린더 sync 는 시간에 민감한 요약 dispatcher 와 무거운 AI 요약 양쪽에서 격리된다.
 
 > 프로덕션 배포 절차는 `deploy` 스킬 참고 (`.claude/skills/deploy/SKILL.md`).
 

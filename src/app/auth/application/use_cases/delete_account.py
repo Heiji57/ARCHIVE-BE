@@ -1,7 +1,7 @@
 """계정 삭제 — soft delete(01 §3).
 
 두 단계로 나눈다 — Redis·파일·외부 작업은 DB 커밋이 확인된 뒤에만(롤백되면 아무것도 바뀌지 않게).
-1. `DeleteAccountUseCase`(요청 트랜잭션): users.deleted_at, OAuth·Google Calendar 연결 행 삭제
+1. `DeleteAccountUseCase`(요청 트랜잭션): users.deleted_at, OAuth·캘린더·메신저 연결 행 삭제
    (같은 GitHub·Google 계정으로 다시 가입할 수 있게), 프로필 사진 키 비우기.
 2. `FinishAccountDeletionUseCase`(작업 `worker.finish_account_deletion` — deleted_at 커밋을 확인한
    뒤): 남은 access token 표식, 모든 refresh 세션 폐기, 사진 파일 삭제. 외부 토큰 철회는 그 작업이
@@ -28,6 +28,7 @@ from app.auth.domain.exceptions.exceptions import (
     ReauthRequiredException,
 )
 from app.auth.domain.repositories.repository import IOAuthConnectionRepository
+from app.chat.domain.repositories.repository import IChatRepository
 from app.google_calendar.domain.repositories.repository import (
     IGoogleCalendarConnectionRepository,
 )
@@ -47,10 +48,12 @@ class DeleteAccountUseCase:
         user_repo: IUserRepository,
         oauth_repo: IOAuthConnectionRepository,
         calendar_repo: IGoogleCalendarConnectionRepository,
+        chat_repo: IChatRepository,
     ) -> None:
         self._user_repo = user_repo
         self._oauth_repo = oauth_repo
         self._calendar_repo = calendar_repo
+        self._chat_repo = chat_repo
 
     async def execute(
         self, current: UserContext, confirm: str, now: float | None = None
@@ -77,6 +80,9 @@ class DeleteAccountUseCase:
         if calendar is not None:
             tokens.append(ExternalToken("google", calendar.refresh_token))
             await self._calendar_repo.delete_by_user_id(user.id)
+
+        # 메신저 연결·보낸 메시지 기록 — 지운 뒤에는 알림도 버튼도 없어야 한다.
+        await self._chat_repo.delete_all_for_user(user.id)
 
         if user.avatar_key:  # 공개 경로로 서빙되는 사진은 30일 기다리지 않고 바로 내린다
             await self._user_repo.save(replace(user, avatar_key=None, updated_at=datetime.now(UTC)))

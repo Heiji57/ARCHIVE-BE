@@ -82,7 +82,8 @@ class CommitPort(Protocol):
         ...
 
     async def list_range(self, user_id: str, from_day: date, to_day: date) -> list[dict[str, Any]]:
-        """기간 본인 커밋 [{date, repository, message}]. 미연결·실패면 빈 목록."""
+        """기간 본인 커밋 [{date, repository, message, own}]. 미연결·실패면 빈 목록.
+        own=False 는 작성자가 본인인지 가릴 수 없는 커밋(committer 로만 맞음)."""
         ...
 
 
