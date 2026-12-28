@@ -19,6 +19,21 @@ def test_mask_query_secrets_hides_only_token_values():
     assert mask_query_secrets("/api/v1/todos?date=2026-11-16") == "/api/v1/todos?date=2026-11-16"
 
 
+def test_oauth_callback_code_and_state_are_hidden_only_on_callbacks():
+    for path in (
+        "/api/v1/chat/discord/callback",
+        "/api/v1/auth/oauth/google/callback",
+        "/api/v1/calendar/callback",
+    ):
+        assert (
+            mask_query_secrets(f"{path}?code=s3cret&state=nonce&x=1")
+            == f"{path}?code=***&state=***&x=1"
+        )
+    assert mask_query_secrets("/api/v1/settings?code=KR&state=a") == (
+        "/api/v1/settings?code=KR&state=a"
+    )
+
+
 @pytest.fixture
 def configured():
     # 호출 단계 전에 — configure_logging 은 루트 핸들러를 갈아 끼워 caplog 핸들러를 떼어 낸다.

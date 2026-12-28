@@ -31,6 +31,11 @@ class CommitAdapter:
             _log.info("ai.commits_unavailable", user_id=user_id, code=e.code)
             return []
         return [
-            {"date": c.date_key, "repository": c.full_name, "message": c.message}
+            {
+                "date": c.date_key,
+                "repository": c.full_name,
+                "message": c.message,
+                "own": c.own_author,
+            }
             for c in result.commits
         ]

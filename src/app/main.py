@@ -19,6 +19,8 @@ from app.auth.presentation.router import router as auth_router
 from app.auth.presentation.router_v2 import router as auth_router_v2
 from app.calendars.infrastructure.container.providers import CalendarsProvider
 from app.calendars.presentation.router import router as calendars_router
+from app.chat.infrastructure.container.providers import ChatProvider
+from app.chat.presentation.router import router as chat_router
 from app.data.infrastructure.container.providers import DataProvider
 from app.data.presentation.export_router import router as export_router
 from app.data.presentation.router import router as trash_router
@@ -110,6 +112,7 @@ def create_app() -> FastAPI:
         CalendarsProvider(),
         AiProvider(),
         DataProvider(),
+        ChatProvider(),
         HttpSessionProvider(),
     )
     setup_dishka(container, app=app)
@@ -189,6 +192,7 @@ def create_app() -> FastAPI:
     app.include_router(trash_router, prefix="/api/v1")
     app.include_router(export_router, prefix="/api/v1")
     app.include_router(ai_router, prefix="/api/v1")
+    app.include_router(chat_router, prefix="/api/v1")
     # v2 — 에러 코드·검증이 v1 과 달라지는 엔드포인트만 (나머지는 v1 유지). GitHub/Calendar 는
     # 핸들러가 같고 코드 선택만 경로 prefix 로 갈린다(errors/handler.py _V1_LEGACY_CODES).
     app.include_router(auth_router_v2, prefix="/api/v2")

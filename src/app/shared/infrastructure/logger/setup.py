@@ -27,8 +27,15 @@ _QUIET_LOGGERS = ("httpx", "httpcore", "boto3", "botocore", "s3transfer", "urlli
 _SECRET_QUERY = re.compile(r"([?&](?:token|access_token)=)[^&#\s\"]*", re.IGNORECASE)
 
 
+# OAuth callback(로그인·캘린더·메신저)의 일회용 code 와 state.
+# 이름이 흔해 callback 경로에서만 가린다.
+_CALLBACK_QUERY = re.compile(r"([?&](?:code|state)=)[^&#\s\"]*", re.IGNORECASE)
+
+
 def mask_query_secrets(text: str) -> str:
     """`?token=abc&x=1` → `?token=***&x=1`. 다른 파라미터·경로는 그대로."""
+    if "/callback?" in text:
+        text = _CALLBACK_QUERY.sub(r"\1***", text)
     return _SECRET_QUERY.sub(r"\1***", text)
 
 

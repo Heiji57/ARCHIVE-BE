@@ -25,6 +25,7 @@ from app.ai.domain.repositories.repository import IConversationRepository
 from app.ai.infrastructure.container.providers import AiProvider
 from app.ai.infrastructure.events import CommitAwareSink, RedisEventSink
 from app.calendars.infrastructure.container.providers import CalendarsProvider
+from app.chat.infrastructure.container.providers import ChatProvider
 from app.data.infrastructure.container.providers import DataProvider
 from app.notification.application.services.notifier import (
     STREAM_CHANNEL,
@@ -48,7 +49,12 @@ def _get_container() -> AsyncContainer:
     global _container
     if _container is None:
         _container = make_async_container(
-            AppProvider(), RequestProvider(), CalendarsProvider(), AiProvider(), DataProvider()
+            AppProvider(),
+            RequestProvider(),
+            CalendarsProvider(),
+            AiProvider(),
+            DataProvider(),
+            ChatProvider(),
         )
     return _container
 

@@ -8,7 +8,7 @@
 확률)·빈 칸 시각과 길이·버튼 순서를 정한다(`LearningService`, `suggestion_ranker`).
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from typing import Any, Literal
@@ -99,12 +99,24 @@ class GetSuggestionsUseCase:
         self._svc = svc
 
     async def execute(
-        self, user_id: str, day: date, now: datetime | None = None
+        self,
+        user_id: str,
+        day: date,
+        now: datetime | None = None,
+        show: Callable[[list[SuggestionCandidate]], SuggestionCandidate | None] | None = None,
+        until: datetime | None = None,
     ) -> list[Suggestion]:
+        """`show` 를 주면(메신저) 후보 중 그것이 고른 하나만 저장·기록한다 — 사용자에게 안 보인
+        후보가 '무시' 로 학습되지 않게. 이때는 커밋을 조회하지 않고(commit_match 를 쓰지 않음, 버튼
+        응답 시간 안에 끝나게) 숨김 표시도 남기지 않는다. 없으면(앱) 지금까지와 같다.
+        `until`(메신저)은 빈 칸을 그 시각 안에 맞춘다(길면 줄인다)."""
         settings, tz = await self._svc.context(user_id)
         now = (now or datetime.now(UTC)).astimezone(tz)
         model = await self._svc.learning.model(user_id, now)
-        candidates = await self._candidates(user_id, day, now, settings, tz, model)
+        candidates = await self._candidates(
+            user_id, day, now, settings, tz, model, include_commits=show is None,
+            until=until,
+        )
         ranked = model is not None and model.can_rank
         hidden_by_rank: set[tuple[str, str]] = set()
         if model is not None:
@@ -119,12 +131,25 @@ class GetSuggestionsUseCase:
             (s.kind, s.todo_id): s
             for s in await self._svc.repo.list_for_date(user_id, day.isoformat())
         }
+        if show is not None:
+            open_ = [
+                c
+                for c in candidates
+                if (prev := existing.get((c.kind, c.todo_id))) is None or prev.status == "shown"
+            ]
+            picked = show(open_)
+            candidates = [picked] if picked is not None else []
+            hidden_by_rank = set()
+
         shown: list[Suggestion] = []
         for c in candidates:
             prev = existing.get((c.kind, c.todo_id))
             if prev is not None and prev.status != "shown":
                 continue  # 넘겼거나 이미 적용한 추천은 다시 내지 않는다
             payload = _payload(c)
+            if prev is not None and show is not None:
+                # 메신저는 있는 행의 값(앱 카드가 보여 준 시각)을 덮지 않는다 — 숨김 표시만 지운다.
+                payload = {k: v for k, v in prev.payload.items() if k != "hidden"}
             if prev is None:
                 # 같은 날을 동시에 두 번 불러도 한 행 — 늦은 쪽은 먼저 들어간 행을 받는다.
                 new_id = generate_id("sugg")
@@ -191,6 +216,8 @@ class GetSuggestionsUseCase:
         settings: UserSettings,
         tz: ZoneInfo,
         model: BehaviorModel | None,
+        include_commits: bool = True,
+        until: datetime | None = None,
     ) -> list[SuggestionCandidate]:
         t = texts(settings.locale)
         todos = await self._svc.todos.list_on(user_id, day.isoformat())
@@ -214,9 +241,10 @@ class GetSuggestionsUseCase:
                 t,
                 now=now if day == now.date() else None,
                 model=model,
+                until=until,
             )
 
-        messages = await self._svc.commits.messages_on(user_id, day)
+        messages = await self._svc.commits.messages_on(user_id, day) if include_commits else []
         if messages:
             out += commit_match_suggestions(todos, messages, t)
         # 같은 할 일에 여러 종류가 겹치면 앞 종류(지난 마감 > 빈 칸 > 커밋)만 남긴다.
@@ -240,10 +268,12 @@ class ApplySuggestionUseCase:
         action_index: int | None = None,
         now: datetime | None = None,
         action_code: str | None = None,
+        override: dict[str, Any] | None = None,
     ) -> Suggestion:
         """`action_code` 로 고른다(학습으로 버튼 순서가 바뀔 수 있어 위치보다 안전하다).
 
         둘 다 주면 그 위치의 code 가 같아야 한다 — 오래된 화면의 위치로 다른 행동을 적용하지 않게.
+        `override`(메신저)는 이번 적용에서만 행동의 값을 바꾼다(저장된 payload 는 그대로).
         """
         suggestion = await _get(self._svc.repo, user_id, suggestion_id)
         if suggestion.status != "shown":
@@ -259,13 +289,15 @@ class ApplySuggestionUseCase:
         if not 0 <= action_index < len(actions):
             raise AiSuggestionActionInvalidException("Unknown action.")
         action = actions[action_index]
-        patch = action.patch
+        patch = {**action.patch, **(override or {})}
 
         current = await self._svc.todos.get(user_id, suggestion.todo_id)
         if current is None:
             raise AiSuggestionNotFoundException("The todo no longer exists.")
         if suggestion.kind == "free_slot":
-            await self._check_slot_still_free(user_id, suggestion, now or datetime.now(UTC))
+            await self._check_slot_still_free(
+                user_id, suggestion, now or datetime.now(UTC), override
+            )
         applied: dict[str, Any]
         if action.code == "drop":
             # 내려놓기 — 휴지통으로(30일 안에 되살릴 수 있다). 반복 회차는 규칙이 이 버튼을 안 만든다.
@@ -297,13 +329,19 @@ class ApplySuggestionUseCase:
         return saved
 
     async def _check_slot_still_free(
-        self, user_id: str, suggestion: Suggestion, now: datetime
+        self,
+        user_id: str,
+        suggestion: Suggestion,
+        now: datetime,
+        override: dict[str, Any] | None = None,
     ) -> None:
         """추천을 만든 뒤 지나갔거나 다른 일이 들어온 칸이면 적용하지 않는다.
 
         다시 불러 새 칸을 받게 한다.
         """
         slot = suggestion.payload.get("slot") or {}
+        if override and "start_time" in override:
+            slot = {"start": override["start_time"], "end": override["end_time"]}
         start, end = datetime.fromisoformat(slot["start"]), datetime.fromisoformat(slot["end"])
         if start < now:
             raise AiSuggestionActionInvalidException("The slot has passed.")

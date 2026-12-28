@@ -183,6 +183,7 @@ async def save_proposal(
                     # 적용할 때 사용자가 한 번 더 확인해야 하는지 — 커밋만 읽고 쓴 회고는 빼 준다.
                     "confirm_required": ctx.restricted
                     and not (is_retro and not ctx.unattended and ctx.scan.commits_only),
+                    **({"unverified_commits": True} if ctx.unverified_commits else {}),
                 },
             },
             created_at=datetime.now(UTC),

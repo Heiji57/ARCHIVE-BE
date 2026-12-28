@@ -31,6 +31,7 @@ MAX_OVERDUE = 10
 MAX_FREE_SLOT = 3
 MAX_COMMIT_MATCH = 3
 _SLOT_GRANULARITY = timedelta(minutes=15)
+_GAP_GRANULARITY = timedelta(minutes=5)  # 메신저의 "지금부터" 빈 구간
 DEFER_THRESHOLD = 2  # 이만큼 뒤로 미룬 일은 "내려놓기"를 먼저 권한다
 _URGENCY_DAYS = 14
 
@@ -167,12 +168,13 @@ def best_free_slot(
     length: timedelta,
     not_before: datetime | None = None,
     score: Callable[[datetime, datetime], float] | None = None,
+    step: timedelta = _SLOT_GRANULARITY,
 ) -> tuple[datetime, datetime] | None:
     """busy 와 겹치지 않는 길이 `length` 칸 중 score 가 가장 큰 것(같으면 이른 것).
 
     score 가 없으면 가장 이른 칸 — `find_free_slots` 의 한 칸과 같다.
     """
-    cursor = _ceil(max(work_start, not_before or work_start), _SLOT_GRANULARITY)
+    cursor = _ceil(max(work_start, not_before or work_start), step)
     best: tuple[datetime, datetime] | None = None
     best_score = float("-inf")
     while cursor + length <= work_end:
@@ -183,7 +185,7 @@ def best_free_slot(
             value = score(cursor, end)
             if value > best_score:
                 best, best_score = (cursor, end), value
-        cursor += _SLOT_GRANULARITY
+        cursor += step
     return best
 
 
@@ -196,11 +198,15 @@ def free_slot_suggestions(
     t: dict[str, str],
     now: datetime | None = None,
     model: BehaviorModel | None = None,
+    until: datetime | None = None,
 ) -> list[SuggestionCandidate]:
     """그날의 시간 없는 할 일을 일하는 시간 안 빈 칸에 넣자고 한다. 시간 있는 할 일이 busy.
 
     할 일마다 차례로 한 칸씩 — 찾은 칸은 다음 할 일의 busy 가 된다. `model` 이 있으면 길이는
     태그별 추정, 칸은 평소 하던 시간대 쪽(증거가 충분할 때만).
+
+    `until`(메신저)을 주면 지금부터 until 까지의 빈 구간 하나에 넣는다 — 길이가 남은 시간보다 길면
+    줄이고, 한 번에 하나만 보여 주므로 후보끼리 칸을 나눠 갖지 않는다.
     """
     tz = work_start.tzinfo
     # 칸 계산은 UTC 로 — 같은 ZoneInfo 끼리의 덧셈은 벽시계 기준이라
@@ -212,6 +218,11 @@ def free_slot_suggestions(
     ]
     candidates = [x for x in todos if x.is_open and x.start_time is None]
     out: list[SuggestionCandidate] = []
+    step, not_before = _SLOT_GRANULARITY, now
+    if until is not None:
+        # 시작은 지금보다 **뒤**의 5분 경계 — 정각에 돌아도 누를 시간이 남게.
+        step = _GAP_GRANULARITY
+        not_before = now + timedelta(microseconds=1) if now else None
     for todo in candidates:
         if len(out) >= MAX_FREE_SLOT:
             break
@@ -220,6 +231,13 @@ def free_slot_suggestions(
             if model is not None
             else (default_minutes, False)
         )
+        length = timedelta(minutes=minutes)
+        if until is not None:
+            work_end = min(work_end, until)
+            first = _ceil(max(work_start, not_before or work_start).astimezone(UTC), step)
+            length = min(length, work_end.astimezone(UTC) - first)
+            if length <= timedelta(0):
+                break
         profile = hour_profile(model, todo.tag) if model is not None else None
         score: Callable[[datetime, datetime], float] | None = None
         if profile is not None:
@@ -234,14 +252,16 @@ def free_slot_suggestions(
             work_start.astimezone(UTC),
             work_end.astimezone(UTC),
             busy,
-            timedelta(minutes=minutes),
-            not_before=now.astimezone(UTC) if now else None,
+            length,
+            not_before=not_before.astimezone(UTC) if not_before else None,
             score=score,
+            step=step,
         )
         if found is None:
             continue
         start, end = found
-        busy.append(found)
+        if until is None:
+            busy.append(found)
         local_start, local_end = start.astimezone(tz), end.astimezone(tz)
 
         reason, reason_code = t["free_reason"], "free_slot"

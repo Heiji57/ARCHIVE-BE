@@ -24,6 +24,8 @@ from app.shared.domain.utils.period import week_start_of
 async def _list_commits(ctx: AgentContext, args: dict[str, Any]) -> dict[str, Any]:
     start, end = range_arg(args)
     commits = await ctx.commits.list_range(ctx.user_id, start, end)
+    if ctx.allowed_tools is not None and any(not c.get("own") for c in commits):
+        ctx.unverified_commits = True
     return capped(
         "commits",
         [

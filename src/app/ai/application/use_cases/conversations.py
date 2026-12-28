@@ -164,6 +164,8 @@ class RunAiTurnUseCase:
         answer_length: str = "normal",
         meter: TokenMeter | None = None,
         unattended: bool = False,
+        allowed_tools: frozenset[str] | None = None,
+        now: datetime | None = None,
     ) -> tuple[AgentOutcome, str]:
         """(결과, 저장한 답 메시지 id). `done` 이벤트는 호출자가 **커밋 뒤** 보낸다 — 그래야 FE 가
         done 을 받고 메시지를 다시 읽을 때 답이 보인다. `meter` 에는 모델 호출마다 토큰이 쌓인다 —
@@ -178,7 +180,7 @@ class RunAiTurnUseCase:
             conversation_id=conversation.id,
             settings=settings,
             tz=ZoneInfo(user.timezone if user else "UTC"),
-            now=datetime.now(UTC),
+            now=now or datetime.now(UTC),
             todos=self._todos,
             commits=self._commits,
             retros=self._retros,
@@ -188,6 +190,7 @@ class RunAiTurnUseCase:
             memories=memories or [],
             answer_length=answer_length,
             unattended=unattended,
+            allowed_tools=allowed_tools,
         )
         if enabled_sources is not None:
             ctx.enabled_sources = enabled_sources

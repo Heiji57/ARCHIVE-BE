@@ -66,6 +66,8 @@ class CommitItem:
     author: str
     committed_at: datetime
     date_key: str  # 사용자 tz 기준 커밋 날짜 — FE 가 이 값으로 묶는다
+    # 작성자(author)가 본인인지. committer 로만 맞은 커밋(남이 쓴 것을 병합·rebase)은 False.
+    own_author: bool = False
 
     def to_cache(self) -> dict[str, Any]:
         d = asdict(self)
@@ -240,6 +242,8 @@ class GetCommitsByDateUseCase:
                         author=c.author,
                         committed_at=c.committed_at,
                         date_key=day,
+                        own_author=c.author_login == creds.login
+                        or (c.author_email or "") in verified_emails_set,
                     )
                 )
             return by_day, truncated
