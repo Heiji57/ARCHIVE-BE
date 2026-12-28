@@ -71,7 +71,7 @@ async def run_ticks(container: AsyncContainer, now: datetime) -> None:
     for delivery_id in stale:
         try:
             async with container() as request:
-                await (await request.get(RetroMessageUseCase)).deliver(delivery_id, None)
+                await (await request.get(RetroMessageUseCase)).deliver(delivery_id, None, now)
         except Exception:
             # 배달별 격리 경계
             _log.exception("chat.stale_delivery_failed", delivery_id=delivery_id)
@@ -94,7 +94,7 @@ async def deliver_retro(
         else datetime.combine(day, time(23, 59), view.tz),
     )
     async with container() as request:
-        await (await request.get(RetroMessageUseCase)).deliver(delivery_id, conversation_id)
+        await (await request.get(RetroMessageUseCase)).deliver(delivery_id, conversation_id, now)
 
 
 async def _run_turn(

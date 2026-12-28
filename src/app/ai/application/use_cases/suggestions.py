@@ -104,15 +104,18 @@ class GetSuggestionsUseCase:
         day: date,
         now: datetime | None = None,
         show: Callable[[list[SuggestionCandidate]], SuggestionCandidate | None] | None = None,
+        until: datetime | None = None,
     ) -> list[Suggestion]:
         """`show` 를 주면(메신저) 후보 중 그것이 고른 하나만 저장·기록한다 — 사용자에게 안 보인
         후보가 '무시' 로 학습되지 않게. 이때는 커밋을 조회하지 않고(commit_match 를 쓰지 않음, 버튼
-        응답 시간 안에 끝나게) 숨김 표시도 남기지 않는다. 없으면(앱) 지금까지와 같다."""
+        응답 시간 안에 끝나게) 숨김 표시도 남기지 않는다. 없으면(앱) 지금까지와 같다.
+        `until`(메신저)은 빈 칸을 그 시각 안에 맞춘다(길면 줄인다)."""
         settings, tz = await self._svc.context(user_id)
         now = (now or datetime.now(UTC)).astimezone(tz)
         model = await self._svc.learning.model(user_id, now)
         candidates = await self._candidates(
-            user_id, day, now, settings, tz, model, include_commits=show is None
+            user_id, day, now, settings, tz, model, include_commits=show is None,
+            until=until,
         )
         ranked = model is not None and model.can_rank
         hidden_by_rank: set[tuple[str, str]] = set()
@@ -211,6 +214,7 @@ class GetSuggestionsUseCase:
         tz: ZoneInfo,
         model: BehaviorModel | None,
         include_commits: bool = True,
+        until: datetime | None = None,
     ) -> list[SuggestionCandidate]:
         t = texts(settings.locale)
         todos = await self._svc.todos.list_on(user_id, day.isoformat())
@@ -234,6 +238,7 @@ class GetSuggestionsUseCase:
                 t,
                 now=now if day == now.date() else None,
                 model=model,
+                until=until,
             )
 
         messages = await self._svc.commits.messages_on(user_id, day) if include_commits else []

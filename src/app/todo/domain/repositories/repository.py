@@ -177,7 +177,7 @@ class ITodoRepository(ABC):
     @abstractmethod
     async def set_external_origin(self, todo_id: str, user_id: str, origin: str) -> None:
         """출처(external_origin)가 비어 있을 때만 채운다 — 있는 값을 바꾸거나 지우지 않는다.
-        예외: google → ai_tainted (오염된 제안으로 고친 내 일정, 신뢰를 낮추는 쪽으로만)."""
+        예외(신뢰를 낮추는 쪽으로만): google → ai_commit·ai_tainted, ai_commit → ai_tainted."""
         ...
 
     @abstractmethod

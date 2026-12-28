@@ -167,12 +167,18 @@ class ChatInteractionUseCase:
         item = todos[index]
         if bool(item.get("done")) == done:
             return _private(view.t["already"]), None
-        status = "done" if done else item["status"]
-        item["id"] = await self._todos.set_status(delivery.user_id, item["id"], status)
+        current = await self._todos.get(delivery.user_id, item["id"])
+        if current is None:  # 지운 일정(취소한 반복 회차 포함) — 고치면 되살아난다
+            return _private(view.t["deleted"]), None
+        # 그사이 앱에서 끝냈거나(끝냄) 다시 바꿨으면(되돌리기) 값은 두고 메시지만 맞춘다.
+        changed = None
+        if (current.status == "done") != done:
+            status = "done" if done else item["status"]
+            item["id"] = await self._todos.set_status(delivery.user_id, item["id"], status)
+            changed = Changed([item["date_key"]], [item["id"]])
         item["done"] = done
         payload["todos"] = todos
         message = render.schedule_message(delivery.id, payload, view.t, self._messenger.escape)
-        changed = Changed([item["date_key"]], [item["id"]])
         return Outcome(Reply("update", message), changed), None
 
     # ── 2. 빈 시간 추천 ──
@@ -188,7 +194,13 @@ class ChatInteractionUseCase:
     ) -> tuple[Outcome, str | None]:
         if delivery.state != "open":
             return _private(view.t["already"]), None
-        applied = await self._suggestions.apply(delivery.user_id, payload["suggestion_id"], now)
+        applied = await self._suggestions.apply(
+            delivery.user_id,
+            payload["suggestion_id"],
+            now,
+            _shown_slot(payload),
+            datetime.fromisoformat(payload["until_at"]),
+        )
         title, _ = render.line(payload["title"], self._messenger.escape)
         if applied.slot:
             text = view.t["scheduled"].format(
@@ -227,6 +239,7 @@ class ChatInteractionUseCase:
             seen=[*payload["seen"], picked.todo_id],
             title=picked.title,
             when=render.span(*picked.slot, view.tz) if picked.slot else "",
+            slot=[x.isoformat() for x in picked.slot] if picked.slot else None,
             overdue=picked.kind == "overdue",
         )
         message = render.free_slot_message(delivery.id, payload, view.t, self._messenger.escape)
@@ -326,11 +339,14 @@ class ChatInteractionUseCase:
         view: UserView,
         now: datetime,
     ) -> tuple[Outcome, str | None]:
-        indices = payload.get("pending_selection")
-        if not indices:
+        if delivery.state != "open":
+            return _private(view.t["already"]), None
+        # 확인창마다 번호가 다르다 — 지난 확인창으로는 나중에 고른 항목이 적용되지 않는다.
+        pending = payload.get("pending_selection")
+        if not pending or interaction.index != pending["n"]:
             return _private(view.t["expired"]), None
         return await self._approve(
-            connection, delivery, payload, view, indices, from_dm=False, confirmed=True
+            connection, delivery, payload, view, pending["indices"], from_dm=False, confirmed=True
         )
 
     async def _approve(
@@ -357,12 +373,14 @@ class ChatInteractionUseCase:
             p is not None and not one_click(p.provenance) for p in proposals.values()
         )
         if needs_confirm and not confirmed:
-            payload["pending_selection"] = indices
+            n = payload.get("confirm_seq", 0) + 1
+            payload["confirm_seq"] = n
+            payload["pending_selection"] = {"n": n, "indices": indices}
             lines = [view.t["confirm_prompt"], *(f"• {i['label']}" for i in items)]
             if any(i["truncated"] for i in items):
                 lines.append(view.t["truncated"])
             text = render.cut("\n".join(lines), render.MAX_TEXT)[0]
-            button = Button(view.t["confirm"], "confirm", "danger")
+            button = Button(view.t["confirm"], "confirm", "danger", index=n)
             return _private(text, [button], delivery.id), None
 
         applied_ids: list[str] = []
@@ -373,7 +391,11 @@ class ChatInteractionUseCase:
                 # 제안마다 따로 — 하나가 실패해도 나머지는 적용한다.
                 async with self._tx.savepoint():
                     result = await self._proposals.apply(
-                        delivery.user_id, proposal_id, [i["key"] for i in group]
+                        delivery.user_id,
+                        proposal_id,
+                        [i["key"] for i in group],
+                        # 확인 없이 한 번에 승인한 것만 '커밋을 읽고 만든 것' 으로 남는다.
+                        commit_origin=not needs_confirm,
                     )
             except BaseAppException as e:
                 reason = view.t[_REASONS[e.code]] if e.code in _REASONS else e.code
@@ -485,6 +507,12 @@ class ChatInteractionUseCase:
         payload["added"] = added
         changed = Changed([item["date_key"]], [item["todo_id"]])
         return Outcome(Reply("update", OutMessage(view.t["add_undone"])), changed), None
+
+
+def _shown_slot(payload: dict[str, Any]) -> tuple[datetime, datetime] | None:
+    """메시지에 보인 시각 — 그사이 앱이 추천을 다시 계산했어도 이 시각을 적용한다."""
+    slot = payload.get("slot")
+    return (datetime.fromisoformat(slot[0]), datetime.fromisoformat(slot[1])) if slot else None
 
 
 def _changes(proposal: ChatProposal) -> Changed:

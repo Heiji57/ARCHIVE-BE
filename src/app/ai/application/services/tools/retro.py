@@ -34,7 +34,6 @@ from app.ai.domain.services.retro_template import (
     parse,
 )
 from app.ai.domain.services.untrusted import (
-    EXTERNAL_SOURCES,
     clean_block,
     clean_edit,
     clean_field,
@@ -69,7 +68,7 @@ def _visible(ctx: AgentContext, retros: list[dict[str, Any]]) -> list[dict[str, 
     """예약 실행은 외부 데이터로 다루는 회고(ai_tainted)를 모델에 넘기지 않는다."""
     if not ctx.unattended:
         return retros
-    return [r for r in retros if _source(r) not in EXTERNAL_SOURCES]
+    return [r for r in retros if _source(r) not in ctx.hidden_origins]
 
 
 def _target(ctx: AgentContext, args: dict[str, Any]) -> tuple[date, str]:

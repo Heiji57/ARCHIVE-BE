@@ -1244,6 +1244,8 @@ auth:user_sessions:{user_id}                # Set, TTL 동일
 
 Beat: `worker.dispatch_chat_ticks`(1분, default, `expires` 55초), `worker.purge_chat_records`(UTC 04:10). 회고 알림 `worker.deliver_chat_retro` 는 `ai_tasks`. 규칙 상세는 `src/app/chat/CLAUDE.md`.
 
+버튼은 누른 시점의 값을 다시 본다(지운 일정은 되살리지 않고, 사용자가 바꾼 시간·상태는 덮지 않는다). 빈 시간 추천은 빈 구간에 맞춰 길이를 줄이고 메시지에 보인 시각을 적용한다. 한 번에 승인한 제안으로 만든 할 일·회고는 `ai_commit`(다음 날 회고 알림 차례가 읽음), 확인을 거친 것은 `ai_tainted`. access log 는 `/callback` 주소의 `code`·`state` 를 가린다(로그인·캘린더·메신저 callback 모두).
+
 ---
 
 ## 18. 인증 / 인가

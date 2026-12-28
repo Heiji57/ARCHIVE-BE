@@ -82,6 +82,11 @@ class IChatRepository(ABC):
     async def save_delivery(self, delivery: ChatDelivery) -> None: ...
 
     @abstractmethod
+    async def set_message_id(self, delivery_id: str, message_id: str, now: datetime) -> None:
+        """보낸 뒤 메시지 id 만 남긴다 — 그사이 버튼이 바꾼 내용·상태는 그대로."""
+        ...
+
+    @abstractmethod
     async def open_pending(self, delivery_id: str) -> bool:
         """pending → open. 한 곳만 성공한다(회고 작업과 뒤처리 중 먼저 온 쪽이 보낸다)."""
         ...

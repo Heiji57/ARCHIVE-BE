@@ -196,11 +196,15 @@ def free_slot_suggestions(
     t: dict[str, str],
     now: datetime | None = None,
     model: BehaviorModel | None = None,
+    until: datetime | None = None,
 ) -> list[SuggestionCandidate]:
     """그날의 시간 없는 할 일을 일하는 시간 안 빈 칸에 넣자고 한다. 시간 있는 할 일이 busy.
 
     할 일마다 차례로 한 칸씩 — 찾은 칸은 다음 할 일의 busy 가 된다. `model` 이 있으면 길이는
     태그별 추정, 칸은 평소 하던 시간대 쪽(증거가 충분할 때만).
+
+    `until`(메신저)을 주면 지금부터 until 까지의 빈 구간 하나에 넣는다 — 길이가 남은 시간보다 길면
+    줄이고, 한 번에 하나만 보여 주므로 후보끼리 칸을 나눠 갖지 않는다.
     """
     tz = work_start.tzinfo
     # 칸 계산은 UTC 로 — 같은 ZoneInfo 끼리의 덧셈은 벽시계 기준이라
@@ -220,6 +224,13 @@ def free_slot_suggestions(
             if model is not None
             else (default_minutes, False)
         )
+        length = timedelta(minutes=minutes)
+        if until is not None:
+            work_end = min(work_end, until)
+            first = _ceil(max(work_start, now or work_start).astimezone(UTC), _SLOT_GRANULARITY)
+            length = min(length, work_end.astimezone(UTC) - first)
+            if length <= timedelta(0):
+                break
         profile = hour_profile(model, todo.tag) if model is not None else None
         score: Callable[[datetime, datetime], float] | None = None
         if profile is not None:
@@ -234,14 +245,15 @@ def free_slot_suggestions(
             work_start.astimezone(UTC),
             work_end.astimezone(UTC),
             busy,
-            timedelta(minutes=minutes),
+            length,
             not_before=now.astimezone(UTC) if now else None,
             score=score,
         )
         if found is None:
             continue
         start, end = found
-        busy.append(found)
+        if until is None:
+            busy.append(found)
         local_start, local_end = start.astimezone(tz), end.astimezone(tz)
 
         reason, reason_code = t["free_reason"], "free_slot"

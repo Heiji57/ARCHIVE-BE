@@ -68,6 +68,7 @@ class ProposalsUseCase:
         proposal_id: str,
         item_keys: list[str] | None,
         confirm_untrusted: bool = False,
+        commit_origin: bool = False,
     ) -> Proposal:
         proposal = await self._get(user_id, proposal_id)
         if proposal.status == "applied":
@@ -102,9 +103,12 @@ class ProposalsUseCase:
         # 오염된 제안으로 만든 할 일·회고는 출처를 남긴다 — 다음 차례에 '사용자가 쓴 데이터' 로
         # 세탁되지 않게. 확인이 필요 없는 것은 커밋만 읽은 회고뿐이라 그렇게 남긴다 — 다음 날 그
         # 회고를 읽어도 커밋을 읽은 것과 같게.
+        # commit_origin 은 메신저 전용(앱 라우터는 넘기지 않는다): 읽은 외부 데이터가
+        # 본인 커밋뿐이고 내용을 다 본 채 한 번에 승인한 것은 할 일·회고 모두 `ai_commit`.
         origin = None
         if provenance["tainted"]:
-            origin = "ai_tainted" if provenance["confirmRequired"] else "ai_commit"
+            confirm = provenance["confirmRequired"] and not commit_origin
+            origin = "ai_tainted" if confirm else "ai_commit"
         applied = {i["key"]: await applier.apply(user_id, proposal, i, origin) for i in items}
 
         now = datetime.now(UTC)

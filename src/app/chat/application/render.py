@@ -1,10 +1,12 @@
 """메시지 만들기. 남이 쓸 수 있는 글은 모두 `messenger.escape` 를 거친다."""
 
+import re
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.ai.domain.services.retro_template import PLACEHOLDER
 from app.chat.application.dtos.message import Button, OutMessage
 
 Escape = Callable[[str], str]
@@ -75,9 +77,15 @@ def free_slot_message(
     )
 
 
-def date_label(day: str, target: date, t: dict[str, str]) -> str:
+def short_date(day: date) -> str:
+    return f"{day.month}/{day.day}"
+
+
+def date_label(day: str, target: date, t: dict[str, str], today: date) -> str:
+    """'내일' 은 대상 날짜가 아직 오늘일 때만 — 자정을 넘겨 보내면 날짜로 쓴다."""
     d = date.fromisoformat(day)
-    return t["tomorrow"] if d == target + timedelta(days=1) else f"{d.month}/{d.day}"
+    tomorrow = today <= target and d == target + timedelta(days=1)
+    return t["tomorrow"] if tomorrow else short_date(d)
 
 
 def proposal_line(
@@ -87,21 +95,45 @@ def proposal_line(
     tz: ZoneInfo,
     t: dict[str, str],
     escape: Escape,
+    today: date,
 ) -> tuple[str, bool]:
     """할 일 제안 한 줄과 잘렸는지."""
     after = item["after"]
     title, cut_off = line(item["title"], escape)
-    when = date_label(after["date_key"], target, t)
+    when = date_label(after["date_key"], target, t, today)
     if after.get("start_time"):
         end = datetime.fromisoformat(after["end_time"]) if after.get("end_time") else None
         when += " " + span(datetime.fromisoformat(after["start_time"]), end, tz)
     if kind == "move":
-        when = f"{date_label(item['before']['date_key'], target, t)} → {when}"
+        when = f"{date_label(item['before']['date_key'], target, t, today)} → {when}"
     return f"{title} · {when}", cut_off
 
 
+_HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
+_BULLET = re.compile(r"^[-*+]\s+(\[[ xX]\]\s+)?")
+_EMPHASIS = re.compile(r"\*\*|__|`")
+
+
 def quote(content: str, escape: Escape) -> tuple[str, bool]:
-    lines = [f"> {escape(x)}" for x in content.strip().split("\n") if x.strip()]
+    """초안 인용 — 제목은 굵게, 목록은 점으로, 빈 칸 안내와 빈 제목은 뺀다. 글은 모두 escape."""
+    rows: list[tuple[int, str]] = []  # (제목 수준, 글) — 본문은 0
+    for raw in content.strip().split("\n"):
+        text = raw.strip()
+        if not text or text in PLACEHOLDER.values():
+            continue
+        heading = _HEADING.match(text)
+        if heading:
+            rows.append((len(heading[1]), _EMPHASIS.sub("", heading[2]).strip()))
+        else:
+            rows.append((0, _EMPHASIS.sub("", _BULLET.sub("• ", text))))
+    lines: list[str] = []
+    for i, (level, text) in enumerate(rows):
+        if not level:
+            lines.append(f"> {escape(text)}")
+            continue
+        following = rows[i + 1][0] if i + 1 < len(rows) else 1
+        if text and not 0 < following <= level:  # 아래에 내용이 있는 제목만
+            lines.append(f"> **{escape(text)}**")
     return cut("\n".join(lines), MAX_DRAFT)
 
 

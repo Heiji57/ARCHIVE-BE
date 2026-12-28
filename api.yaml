@@ -5852,7 +5852,7 @@ components:
           properties:
             tainted: { type: boolean, description: "외부 출처를 읽었거나, 지시문 같은 데이터를 가렸거나, 예약 실행" }
             confirmRequired: { type: boolean, description: "적용 전에 사용자 확인이 필요한지. 읽은 외부 데이터가 커밋(github·ai_commit)뿐이고 `flagged` 0 인 retro_draft·retro_edit 는 예약 실행이 아니면 false, 그 밖은 tainted 와 같다" }
-            sources: { type: array, items: { type: string, enum: [google_invite, github, ai_commit, ai_tainted, ai_derived, notification, history] }, description: "읽은 외부 출처(대화의 앞선 차례가 읽은 것 포함) — ai_commit 은 커밋만 읽고 AI 가 쓴 회고, ai_derived 는 AI 가 쓴 요약·주제 정리, notification 은 알림 글, history 는 대화 기록에 오염된 차례가 있음" }
+            sources: { type: array, items: { type: string, enum: [google_invite, github, ai_commit, ai_tainted, ai_derived, notification, history] }, description: "읽은 외부 출처(대화의 앞선 차례가 읽은 것 포함) — ai_commit 은 커밋만 읽고 AI 가 만든 회고·할 일, ai_derived 는 AI 가 쓴 요약·주제 정리, notification 은 알림 글, history 는 대화 기록에 오염된 차례가 있음" }
             flagged: { type: integer, description: 지시문처럼 보여 모델에게 가린 데이터 수 }
             unattended: { type: boolean, description: 사람이 보지 않는 예약 실행에서 만든 제안 }
         kind:

@@ -9,6 +9,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from app.ai.application.services.agent_context import AgentContext
 from app.ai.application.services.tools import available
+from app.chat.application import render
 from app.chat.application.dtos.message import Button, Modal, ModalField, OutMessage, Reply
 from app.chat.application.ports import MessengerSendError
 from app.chat.application.use_cases.interactions import parse_day
@@ -217,3 +218,35 @@ async def test_discord_client_calls_and_blocked_codes():
         await client.open_dm("7")
     with pytest.raises(MessengerSendError):
         await client.send("c", OutMessage("x"))
+
+
+def test_invite_links_on_the_old_domain_are_broken_too():
+    for url in ("discordapp.com/invite/abc", "discord.com/invite/abc", "discord.gg/abc"):
+        assert url not in escape(url)
+
+
+def test_draft_quote_is_readable_and_stays_neutralised():
+    content = (
+        "## 오늘 한 일\n\n- **배포** [문서](https://x.test)\n- @everyone\n\n"
+        "## 배운 점\n\n(직접 채워 주세요)\n\n## 내일\n\n### 오전\n\n회의"
+    )
+    text, cut_off = render.quote(content, escape)
+    assert not cut_off
+    assert text.split("\n")[0] == "> **오늘 한 일**"
+    assert "> **내일**" in text and "> **오전**" in text
+    assert "배운 점" not in text and "직접 채워" not in text and "##" not in text
+    assert "> • 배포" in text
+    assert "](" not in text and "https://" not in text  # 링크는 그대로 무력화
+
+
+def test_only_the_fixed_prompt_turn_reads_ai_commit():
+    base = dict(
+        user_id="u", conversation_id=None, settings=UserSettings.default("u"),
+        tz=ZoneInfo("UTC"), now=datetime.now(UTC), todos=None, commits=None, retros=None,
+        proposals=None, sink=None, unattended=True,
+    )  # fmt: skip
+    scheduled = AgentContext(**base)
+    retro = AgentContext(**base, allowed_tools=RETRO_TOOLS)
+    assert "ai_commit" in scheduled.hidden_origins
+    assert retro.hidden_origins == scheduled.hidden_origins - {"ai_commit"}
+    assert {"ai_tainted", "google_invite"} <= retro.hidden_origins

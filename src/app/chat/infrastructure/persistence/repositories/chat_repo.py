@@ -157,6 +157,14 @@ class ChatRepository(IChatRepository):
             .execution_options(synchronize_session=False)
         )
 
+    async def set_message_id(self, delivery_id: str, message_id: str, now: datetime) -> None:
+        await self._session.execute(
+            update(_D)
+            .where(_D.id == delivery_id)
+            .values(message_id=message_id, updated_at=now)
+            .execution_options(synchronize_session=False)
+        )
+
     async def open_pending(self, delivery_id: str) -> bool:
         result = await self._session.execute(
             update(_D)

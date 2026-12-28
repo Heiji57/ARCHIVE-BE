@@ -31,10 +31,18 @@ class ChatProposalAdapter:
         except AiProposalNotFoundException:
             return None
 
-    async def apply(self, user_id: str, proposal_id: str, item_keys: list[str]) -> ChatProposal:
+    async def apply(
+        self, user_id: str, proposal_id: str, item_keys: list[str], commit_origin: bool
+    ) -> ChatProposal:
         # confirm_untrusted — 호출부(interactions)가 one_click 판정과 2차 확인을 마친 뒤에만 부른다.
         return _view(
-            await self._proposals.apply(user_id, proposal_id, item_keys, confirm_untrusted=True)
+            await self._proposals.apply(
+                user_id,
+                proposal_id,
+                item_keys,
+                confirm_untrusted=True,
+                commit_origin=commit_origin,
+            )
         )
 
     async def undo(self, user_id: str, proposal_id: str) -> list[str]:

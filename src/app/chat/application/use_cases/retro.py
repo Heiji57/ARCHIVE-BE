@@ -78,7 +78,9 @@ class RetroMessageUseCase:
         self._tx = tx
         self._app_url = app_url
 
-    async def deliver(self, delivery_id: str, conversation_id: str | None) -> bool:
+    async def deliver(
+        self, delivery_id: str, conversation_id: str | None, now: datetime | None = None
+    ) -> bool:
         """pending 배달을 보낸다. conversation_id 가 없으면 짧은 메시지."""
         if not await self._repo.open_pending(delivery_id):
             return False  # 다른 쪽이 이미 보냈거나 연결이 지워졌다
@@ -92,18 +94,16 @@ class RetroMessageUseCase:
         proposals = (
             await self._proposals.list_for_conversation(conversation_id) if conversation_id else []
         )
-        payload = await self._compose(delivery, view, proposals)
+        today = (now or datetime.now(UTC)).astimezone(view.tz).date()
+        payload = await self._compose(delivery, view, proposals, today)
         delivery = replace(delivery, state="open", payload=payload, updated_at=datetime.now(UTC))
         await self._repo.save_delivery(delivery)
         await self._tx.commit()
-        return await self._sender.send(
-            connection,
-            delivery,
-            render.retro_message(delivery.id, payload, view.t, self._app_url),
-        )
+        message = render.retro_message(delivery.id, payload, view.t, self._app_url)
+        return await self._sender.send(connection, delivery, message) == "sent"
 
     async def _compose(
-        self, delivery: ChatDelivery, view: UserView, proposals: list[ChatProposal]
+        self, delivery: ChatDelivery, view: UserView, proposals: list[ChatProposal], today: date
     ) -> dict[str, Any]:
         t, escape = view.t, self._messenger.escape
         day = date.fromisoformat(delivery.payload["date"])
@@ -146,7 +146,9 @@ class RetroMessageUseCase:
                         if key in have:
                             continue  # 이미 있는 할 일은 다시 제안하지 않는다
                         have.add(key)
-                    text, truncated = render.proposal_line(p.kind, item, day, view.tz, t, escape)
+                    text, truncated = render.proposal_line(
+                        p.kind, item, day, view.tz, t, escape, today
+                    )
                     label = text
                     todo_lines.append(f"{len(todo_lines) + 1}. {text}")
                 warn = warn or not one_click(p.provenance)
@@ -161,15 +163,16 @@ class RetroMessageUseCase:
                     }
                 )
 
-        if forced:
-            head = t["retro_forced"]
-        else:
-            head = t["retro_draft"] if draft else t["retro_missing"]
+        # 자정을 넘겨 보내면 '오늘/내일' 대신 날짜를 쓴다.
+        late = "_on" if today > day else ""
+        kind = "retro_forced" if forced else "retro_draft" if draft else "retro_missing"
+        head = t[kind + late].format(date=render.short_date(day))
         parts = [head]
         if draft:
             parts.append(draft)
         if todo_lines:
-            parts.append(t["ask_todos"] + "\n" + "\n".join(todo_lines))
+            ask = t["ask_todos" + late].format(date=render.short_date(day + timedelta(days=1)))
+            parts.append(ask + "\n" + "\n".join(todo_lines))
         foot: list[str] = []
         if warn:
             foot.append(t["warning"])

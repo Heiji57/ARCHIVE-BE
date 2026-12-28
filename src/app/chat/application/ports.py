@@ -54,7 +54,9 @@ class ChatTodoPort(Protocol):
         """반복 회차를 펼친 할 일."""
         ...
 
-    async def get(self, user_id: str, todo_id: str) -> ChatTodo | None: ...
+    async def get(self, user_id: str, todo_id: str) -> ChatTodo | None:
+        """지웠거나 취소한 것(반복 회차 포함)은 None. `key` 는 list_between 과 같다."""
+        ...
 
     async def set_status(self, user_id: str, todo_id: str, status: str) -> str:
         """바뀐 할 일 id(가상 회차면 새 row id)."""
@@ -66,7 +68,9 @@ class ChatTodoPort(Protocol):
 
 
 class SlotUnavailableError(Exception):
-    """추천한 칸을 다시 잡을 수 없다 — reason 은 문구 키(slot_taken | slot_over)."""
+    """추천을 지금 적용할 수 없다 — reason 은 문구 키.
+
+    slot_taken | slot_over | already | deleted"""
 
     def __init__(self, reason: str) -> None:
         self.reason = reason
@@ -102,8 +106,20 @@ class SuggestionPort(Protocol):
         빈 칸 추천은 지금 비어 있는 구간(`until` 까지) 안에 들어가는 것만."""
         ...
 
-    async def apply(self, user_id: str, suggestion_id: str, now: datetime) -> AppliedSuggestion:
-        """빈 칸이 지났으면 같은 길이로 지금부터 다시 잡는다. 겹치거나 일하는 시간을 넘으면 거절."""
+    async def apply(
+        self,
+        user_id: str,
+        suggestion_id: str,
+        now: datetime,
+        shown: tuple[datetime, datetime] | None,
+        until: datetime,
+    ) -> AppliedSuggestion:
+        """`shown`(메시지에 보인 시각)을 적용한다.
+
+        지났으면 같은 길이로 지금부터(`until` 까지 줄여 잡은 칸은 `until` 까지만) 다시 잡는다.
+        겹치거나 일하는 시간을 넘거나, 그사이 지웠거나 처리한 할 일이면 거절.
+        '오늘로' 는 누른 날 기준.
+        """
         ...
 
     async def dismiss(self, user_id: str, suggestion_id: str) -> None: ...
@@ -127,8 +143,11 @@ class ProposalPort(Protocol):
 
     async def get(self, user_id: str, proposal_id: str) -> ChatProposal | None: ...
 
-    async def apply(self, user_id: str, proposal_id: str, item_keys: list[str]) -> ChatProposal:
-        """사용자가 메시지에서 내용을 보고 승인한 적용."""
+    async def apply(
+        self, user_id: str, proposal_id: str, item_keys: list[str], commit_origin: bool
+    ) -> ChatProposal:
+        """사용자가 메시지에서 내용을 보고 승인한 적용. `commit_origin` 이면 오염된 제안이라도
+        만든 것의 출처를 `ai_commit` 으로 남긴다(확인 없이 한 번에 승인한 경우만)."""
         ...
 
     async def undo(self, user_id: str, proposal_id: str) -> list[str]:

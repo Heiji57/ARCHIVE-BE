@@ -3,6 +3,7 @@
 시각은 2027-03-01(월) Asia/Seoul 기준으로 직접 넘긴다. 기본 일하는 시간은 09:00–18:00.
 """
 
+import asyncio
 import json
 import time
 from dataclasses import replace
@@ -22,9 +23,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 import app.shared.infrastructure.database.models  # noqa: F401  (FK 대상 테이블 등록)
 from app.ai.application.ports import ChatModelPort, CommitPort
+from app.ai.application.use_cases.proposals import ProposalsUseCase
 from app.ai.application.use_cases.suggestions import GetSuggestionsUseCase
 from app.ai.application.use_cases.usage import AiUsageService
-from app.ai.domain.exceptions.exceptions import AiUsageLimitExceededException
+from app.ai.domain.exceptions.exceptions import (
+    AiProposalConfirmRequiredException,
+    AiUsageLimitExceededException,
+)
 from app.ai.domain.models.agent import ModelTurn, ToolCall
 from app.ai.infrastructure.container.providers import AiProvider
 from app.auth.application.use_cases.delete_account import DeleteAccountUseCase
@@ -63,6 +68,8 @@ from app.shared.infrastructure.container.providers import (
     HttpSessionProvider,
     RequestProvider,
 )
+from app.todo.application.use_cases.delete_todo import DeleteTodoUseCase
+from app.todo.domain.repositories.repository import ITodoRepository
 from app.worker.tasks import chat as chat_tasks
 from app.worker.tasks import run_ai_turn
 
@@ -88,6 +95,9 @@ class FakeMessenger:
         self.sent: list[OutMessage] = []
         self.blocked = False
         self.failing = False
+        self.fail_next = 0
+        self.failing_channels: set[str] = set()
+        self.during_send = None  # 보내는 도중에 할 일(메시지를 받자마자 누른 버튼)
         self.account = _DISCORD
 
     def escape(self, value: str) -> str:
@@ -105,9 +115,15 @@ class FakeMessenger:
     async def send(self, channel_id: str, message: OutMessage) -> str:
         if self.blocked:
             raise ChatDeliveryBlockedException("50007")
-        if self.failing:
+        if self.failing or channel_id in self.failing_channels:
+            raise MessengerSendError("429")
+        if self.fail_next:
+            self.fail_next -= 1
             raise MessengerSendError("429")
         self.sent.append(message)
+        if self.during_send is not None:
+            hook, self.during_send = self.during_send, None
+            await hook(message)
         return f"msg-{len(self.sent)}"
 
     async def edit(self, channel_id: str, message_id: str, message: OutMessage) -> None:
@@ -169,9 +185,11 @@ class Model:
     def __init__(self) -> None:
         self.turns: list[ModelTurn] = []
         self.tools: list[list[str]] = []
+        self.histories: list[str] = []
 
     async def generate(self, system, history, tools):
         self.tools.append([t.name for t in tools])
+        self.histories.append(repr(history))
         return self.turns.pop(0)
 
 
@@ -473,12 +491,30 @@ async def test_repeating_virtual_and_past_midnight_todos(world):
 
 async def test_one_failing_send_does_not_block_another_user(world):
     await world.only(schedule_enabled=True)
+    await _connect_other(world)
     await world.todo("todo_c1", "회의", at(14))
-    world.fakes.messenger_.failing = True
+    await world.todo("todo_o1", "점심 약속", at(14), user=_OTHER)
+    world.fakes.messenger_.failing_channels = {f"dm-{_DISCORD}"}
     await world.tick(at(13, 50))  # 예외가 작업 밖으로 나오지 않는다
-    world.fakes.messenger_.failing = False
+    assert [("점심 약속" in m.text) for m in world.sent] == [True]
+    world.fakes.messenger_.failing_channels = set()
     await world.tick(at(13, 51))
-    assert world.sent == []  # 선점 뒤 실패는 다시 보내지 않는다
+    assert len(world.sent) == 1  # 선점 뒤 실패는 다시 보내지 않는다
+
+
+async def _connect_other(world: World) -> None:
+    world.fakes.messenger_.account = "900002"
+    async with world.container() as request:
+        uc = await request.get(ChatConnectionsUseCase)
+        url = await uc.connect_init(_OTHER, "discord")
+        await uc.handle_callback("discord", "code", url.split("state=")[1])
+    world.fakes.messenger_.account = _DISCORD
+    await world.sql(
+        "UPDATE chat_connections SET free_slot_enabled = false, retro_enabled = false"
+        " WHERE user_id = :u",
+        u=_OTHER,
+    )
+    world.sent.clear()
 
 
 async def test_done_button_checks_the_user_and_applies_once(world):
@@ -537,8 +573,9 @@ async def test_free_slot_never_suggests_a_time_outside_the_gap(world):
     await world.only(free_slot_enabled=True)
     await world.todo("todo_c1", "문서 정리")  # 기본 길이 60분
     await world.todo("todo_block1", "회의", at(9, 30), minutes=30)
-    await world.tick(at(9, 1))  # 30분 구간에는 안 들어간다
-    assert world.sent == []
+    await world.tick(at(9, 1))  # 30분 구간 — 남은 시간에 맞춰 줄인다
+    [message] = world.sent
+    assert "09:15–09:30" in message.text
 
 
 async def test_free_slot_button_reschedules_a_passed_slot(world):
@@ -547,7 +584,9 @@ async def test_free_slot_button_reschedules_a_passed_slot(world):
     await world.tick(at(9, 1))
     [message] = world.sent
 
-    outcome = await world.click(message, "slot", at(10, 7))  # 추천한 칸은 지났다
+    # 추천한 칸(09:15)은 지났다. 알림 구간 안에서 보려고 분 경계 30초 전에 누른다.
+    clicked = at(10, 7) - timedelta(seconds=30)
+    outcome = await world.click(message, "slot", clicked)
     assert outcome.reply.kind == "update", outcome.reply.message.text
     [(start, end)] = await world.sql(
         "SELECT start_time, end_time FROM todos WHERE id = 'todo_c1'"
@@ -557,8 +596,10 @@ async def test_free_slot_button_reschedules_a_passed_slot(world):
     assert world.fakes.publisher_.events == []  # 발행은 HTTP 계층이 커밋 뒤에
 
     await world.only(schedule_enabled=True)
-    await world.tick(at(10, 7))
-    assert world.sent == []  # 방금 정한 일은 알림을 또 보내지 않는다
+    await world.todo("todo_c_control", "대조군", at(10, 7))
+    await world.tick(clicked + timedelta(seconds=15))  # 10:07 시작이 알림 대상인 시각
+    [reminder] = world.sent
+    assert "대조군" in reminder.text and "문서 정리" not in reminder.text
 
 
 @pytest.mark.parametrize(
@@ -721,9 +762,12 @@ async def test_retro_needs_second_confirm_for_unverified_or_cut_content(world, o
     assert first.reply.kind == "private"
     assert [b.action for b in first.reply.message.buttons] == ["confirm"]
     assert await _todo_titles(world) == []
-    done = await world.click(message, "confirm", at(21, 41))
+    done = await world.click(
+        message, "confirm", at(21, 41), index=first.reply.message.buttons[0].index
+    )
     assert done.reply.kind == "update"
     assert len(await _todo_titles(world)) == 2
+    assert await _todo_origins(world) == {"ai_tainted"}  # 두 번째 확인을 거친 것
 
 
 async def test_usage_exceeded_sends_a_short_message(world):
@@ -762,7 +806,10 @@ async def test_retro_postponed_past_midnight_keeps_its_date(world):
     await world.tick(at(21, 30))
     assert world.fakes.jobs.ids == []  # 방해 금지 — 미룸
     message = await _retro_reminder(world, at(7, 1, day=2))
-    assert "회의를 마쳤다" in message.text and "내일" in message.text
+    assert "회의를 마쳤다" in message.text
+    # 자정이 지났으니 '오늘/내일' 대신 날짜로.
+    assert message.text.startswith("3/1 회고를") and "3/2 할 일로" in message.text
+    assert "내일" not in message.text and "오늘 회고" not in message.text
     [(sent_date,)] = await world.sql(
         "SELECT retro_sent_date FROM chat_connections WHERE user_id = :u", u=_USER
     )
@@ -870,3 +917,279 @@ async def test_interactions_endpoint_signature_ping_and_publish_after_commit(wor
         )
         assert callback.status_code == 400 and "CHAT_OAUTH_FAILED" in callback.text
     await container.close()
+
+
+# ── 검증에서 나온 항목 ────────────────────────────────────────────────────
+
+
+async def _todo_origins(world: World) -> set[str | None]:
+    rows = await world.sql(
+        "SELECT external_origin FROM todos WHERE user_id = :u AND deleted_at IS NULL", u=_USER
+    )
+    return {r[0] for r in rows}
+
+
+async def _recurring(world: World, todo_id: str, title: str, start: datetime | None) -> None:
+    await world.todo(todo_id, title, start)
+    await world.sql(
+        "UPDATE todos SET recurrence_rule = CAST(:r AS jsonb) WHERE id = :id",
+        r=json.dumps({"unit": "day", "interval": 1}),
+        id=todo_id,
+    )
+
+
+async def test_an_old_confirm_dialog_applies_nothing(world):
+    await world.only(retro_enabled=True)
+    _proposing_turns(world, commits_own=False)
+    message = await _retro_reminder(world)
+    picker = await world.click(message, "pick", at(21, 40))
+    options = dict((label, value) for value, label in picker.reply.message.select.options)
+    first_pick = next(v for k, v in options.items() if "배포 확인" in k)
+    second_pick = next(v for k, v in options.items() if "문서 쓰기" in k)
+    first = await world.click(message, "sel", at(21, 41), values=[first_pick])
+    second = await world.click(message, "sel", at(21, 42), values=[second_pick])
+    old, new = first.reply.message.buttons[0], second.reply.message.buttons[0]
+    assert old.index != new.index
+
+    stale = await world.click(message, "confirm", at(21, 43), index=old.index)
+    assert stale.reply.kind == "private" and await _todo_titles(world) == []
+    await world.click(message, "confirm", at(21, 44), index=new.index)
+    assert await _todo_titles(world) == ["문서 쓰기"]
+
+
+@pytest.mark.parametrize("scope", ["this", "following", "plain"])
+async def test_done_does_not_revive_a_deleted_occurrence(world, scope):
+    await world.only(schedule_enabled=True)
+    if scope == "plain":
+        await world.todo("todo_c1", "아침 운동", at(7, day=2), day=date(2027, 3, 2))
+    else:
+        await _recurring(world, "todo_c1", "아침 운동", at(7))
+    await world.tick(at(6, 50, day=2))
+    [message] = world.sent
+    todo_id = "todo_c1" if scope == "plain" else "todo_c1::2027-03-02"
+    await world.get(
+        DeleteTodoUseCase,
+        lambda uc: uc.execute(todo_id, _USER, "this" if scope == "plain" else scope),
+    )
+
+    outcome = await world.click(message, "done", at(6, 51, day=2), index=0)
+
+    assert outcome.reply.kind == "private" and "지워졌어요" in outcome.reply.message.text
+    rows = await world.sql(
+        "SELECT status FROM todos WHERE user_id = :u AND status = 'done'", u=_USER
+    )
+    assert rows == [] and outcome.changed is None
+
+
+async def test_done_on_an_already_done_todo_only_updates_the_message(world):
+    await world.only(schedule_enabled=True)
+    await world.todo("todo_c1", "회의", at(14))
+    await world.tick(at(13, 50))
+    [message] = world.sent
+    await world.sql("UPDATE todos SET status = 'done' WHERE id = 'todo_c1'")
+    outcome = await world.click(message, "done", at(13, 52), index=0)
+    assert outcome.reply.kind == "update" and "끝냄" in outcome.reply.message.text
+    assert outcome.changed is None
+
+
+async def test_slot_time_set_on_a_recurring_todo_is_not_reminded(world):
+    await world.only(free_slot_enabled=True)
+    await _recurring(world, "todo_c1", "문서 정리", None)
+    await world.tick(at(9, 1))
+    [message] = world.sent
+    outcome = await world.click(message, "slot", at(9, 5))
+    assert outcome.reply.kind == "update", outcome.reply.message.text
+    await world.only(schedule_enabled=True)
+    await world.tick(at(9, 10))  # 09:15 시작이 알림 대상인 시각
+    assert world.sent == []
+
+
+async def test_move_to_today_clicked_the_next_day_moves_to_that_day(world):
+    await world.only(free_slot_enabled=True)
+    await world.todo("todo_c_old", "밀린 일", day=date(2027, 2, 26))
+    await world.tick(at(9, 1))
+    [message] = world.sent
+    outcome = await world.click(message, "slot", at(9, 0, day=2))
+    assert outcome.reply.kind == "update" and "오늘로" in outcome.reply.message.text
+    [(day,)] = await world.sql("SELECT date_key FROM todos WHERE id = 'todo_c_old'")
+    assert day == "2027-03-02" and "2027-03-02" in outcome.changed.date_keys
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE todos SET status = 'done' WHERE id = 'todo_c1'",
+        "UPDATE todos SET start_time = '2027-03-01T06:00:00Z',"
+        " end_time = '2027-03-01T07:00:00Z', timezone = 'Asia/Seoul' WHERE id = 'todo_c1'",
+    ],
+)
+async def test_old_slot_button_keeps_what_the_user_changed(world, change):
+    await world.only(free_slot_enabled=True)
+    await world.todo("todo_c1", "문서 정리")
+    await world.tick(at(9, 1))
+    [message] = world.sent
+    await world.sql(change)
+    query = "SELECT status, start_time, end_time FROM todos WHERE id = 'todo_c1'"
+    before = await world.sql(query)
+    outcome = await world.click(message, "slot", at(9, 5))
+    assert outcome.reply.kind == "private" and "이미 처리" in outcome.reply.message.text
+    assert await world.sql(query) == before
+
+
+@pytest.mark.parametrize(("gap", "end"), [(30, (9, 30)), (45, (9, 45)), (60, (10, 0))])
+async def test_short_gap_gets_a_shorter_suggestion_that_applies_as_shown(world, gap, end):
+    await world.only(free_slot_enabled=True)
+    await world.todo("todo_c1", "문서 정리")  # 기본 길이 60분
+    await world.todo("todo_block", "회의", at(9) + timedelta(minutes=gap), minutes=30)
+    await world.tick(at(9, 3))  # 구간이 시작되고 몇 분 뒤
+    [message] = world.sent
+    shown = f"09:15–{end[0]:02d}:{end[1]:02d}"
+    assert shown in message.text
+    # 그사이 앱이 추천을 다시 계산해(기본 길이) 저장해도 메시지의 시각이 적용된다.
+    await world.get(GetSuggestionsUseCase, lambda uc: uc.execute(_USER, _DAY, now=at(9, 5)))
+    outcome = await world.click(message, "slot", at(9, 10))
+    assert outcome.reply.kind == "update", outcome.reply.message.text
+    assert shown in outcome.reply.message.text
+    [(start, stop)] = await world.sql(
+        "SELECT start_time, end_time FROM todos WHERE id = 'todo_c1'"
+    )
+    assert (start, stop) == (at(9, 15), at(*end))
+
+
+async def test_late_click_on_a_shortened_slot_stays_inside_the_gap(world):
+    await world.only(free_slot_enabled=True)
+    await world.todo("todo_c1", "문서 정리")
+    await world.todo("todo_block", "회의", at(10), minutes=30)
+    await world.tick(at(9, 3))
+    [message] = world.sent
+    outcome = await world.click(message, "slot", at(9, 20))
+    assert "09:20–10:00" in outcome.reply.message.text, outcome.reply.message.text
+
+
+async def test_click_while_sending_is_kept(world):
+    await world.only(schedule_enabled=True)
+    await world.todo("todo_c1", "회의", at(14))
+
+    async def press(message: OutMessage) -> None:
+        await world.click(message, "done", at(13, 50), index=0, interaction_id="early")
+
+    world.fakes.messenger_.during_send = press
+    await world.tick(at(13, 50))
+    [(payload, handled, message_id)] = await world.sql(
+        "SELECT payload, handled_interaction_ids, message_id FROM chat_deliveries"
+    )
+    assert payload["todos"][0]["done"] is True and list(handled) == ["early"]
+    assert message_id == "msg-1"
+
+
+async def test_a_temporary_send_failure_moves_on_to_the_next_batch(world):
+    await world.only(schedule_enabled=True)
+    await world.todo("todo_c1", "회의", at(13, 55))
+    await world.todo("todo_c2", "배포", at(14))
+    world.fakes.messenger_.fail_next = 1
+    await world.tick(at(13, 50))
+    [message] = world.sent
+    assert "배포" in message.text
+
+
+async def test_concurrent_clicks_apply_once(world):
+    await world.only(retro_enabled=True)
+    _proposing_turns(world)
+    message = await _retro_reminder(world)
+    outcomes = await asyncio.gather(
+        *(world.click(message, "all", at(21, 40)) for _ in range(3))
+    )
+    assert sorted(o.reply.kind for o in outcomes) == ["private", "private", "update"]
+    assert await _todo_titles(world) == ["문서 쓰기", "배포 확인"]
+
+
+async def test_concurrent_ticks_send_each_message_once(world):
+    await world.only(schedule_enabled=True, free_slot_enabled=True, retro_enabled=True)
+    await world.todo("todo_c1", "문서 정리")
+    await world.todo("todo_c2", "회의", at(9, 45))
+    await asyncio.gather(*(world.tick(at(9, 40)) for _ in range(3)))
+    assert len(world.sent) == 1  # 일정 알림
+    await world.sql("DELETE FROM todos WHERE id = 'todo_c2'")
+    await asyncio.gather(*(world.tick(at(9, 1)) for _ in range(3)))
+    assert len(world.sent) == 2  # 빈 시간 추천
+    await asyncio.gather(*(world.tick(at(21, 30)) for _ in range(3)))
+    assert len(world.fakes.jobs.ids) == 1
+
+
+def _reading_turns(world: World) -> None:
+    world.fakes.model.turns = [
+        ModelTurn(
+            text=None,
+            calls=(
+                ToolCall("list_todos", {"from": "2027-03-02", "to": "2027-03-02"}),
+                ToolCall("read_retro", {"date": "2027-03-01", "type": "daily"}),
+            ),
+        ),
+        ModelTurn(
+            text=None,
+            calls=(
+                ToolCall(
+                    "propose_todos",
+                    {"summary": "내일", "items": [{"title": "후속", "date": "2027-03-03"}]},
+                ),
+            ),
+        ),
+        ModelTurn(text="ok"),
+    ]
+
+
+async def test_next_evening_reads_what_was_approved_in_one_click(world):
+    await world.only(retro_enabled=True)
+    _proposing_turns(world, draft="어제의 회고 본문")
+    message = await _retro_reminder(world)
+    await world.click(message, "all", at(21, 40))
+    assert await _todo_origins(world) == {"ai_commit"}
+    [(entry_origin,)] = await world.sql(
+        "SELECT external_origin FROM journal_entries WHERE user_id = :u", u=_USER
+    )
+    assert entry_origin == "ai_commit"
+    await world.todo("todo_tainted", "감춰야 할 일", day=date(2027, 3, 2))
+    await world.sql("UPDATE todos SET external_origin = 'ai_tainted' WHERE id = 'todo_tainted'")
+
+    _reading_turns(world)
+    world.fakes.model.histories.clear()
+    world.fakes.jobs.ids.clear()
+    await _retro_reminder(world, at(21, 30, day=2))
+
+    seen = world.fakes.model.histories[1]  # 읽기 도구의 결과
+    assert "배포 확인" in seen and "문서 쓰기" in seen and "어제의 회고 본문" in seen
+    assert "감춰야 할 일" not in seen
+    [(payload,)] = await world.sql(
+        "SELECT payload FROM ai_proposals WHERE user_id = :u AND status = 'pending'", u=_USER
+    )
+    assert "ai_commit" in payload["provenance"]["sources"]
+
+
+async def test_app_apply_of_the_same_proposal_stays_tainted(world):
+    """앱의 apply 규칙과 출처는 그대로 — commit_origin 은 메신저만 넘긴다."""
+    await world.only(retro_enabled=True)
+    _proposing_turns(world)
+    await _retro_reminder(world)
+    [(proposal_id,)] = await world.sql(
+        "SELECT id FROM ai_proposals WHERE user_id = :u AND kind = 'add'", u=_USER
+    )
+    with pytest.raises(AiProposalConfirmRequiredException):
+        await world.get(ProposalsUseCase, lambda uc: uc.apply(_USER, proposal_id, None))
+    await world.get(
+        ProposalsUseCase,
+        lambda uc: uc.apply(_USER, proposal_id, None, confirm_untrusted=True),
+    )
+    assert await _todo_origins(world) == {"ai_tainted"}
+
+
+async def test_todo_origin_only_moves_to_lower_trust(world):
+    await world.todo("todo_c1", "a")
+    origin = "SELECT external_origin FROM todos WHERE id = 'todo_c1'"
+
+    async def mark(value: str):
+        await world.get(ITodoRepository, lambda r: r.set_external_origin("todo_c1", _USER, value))
+        return (await world.sql(origin))[0][0]
+
+    assert await mark("ai_commit") == "ai_commit"
+    assert await mark("ai_tainted") == "ai_tainted"
+    assert await mark("ai_commit") == "ai_tainted"

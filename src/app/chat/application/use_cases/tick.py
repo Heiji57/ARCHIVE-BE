@@ -117,7 +117,8 @@ class ChatTickUseCase:
         await self._tx.commit()
         for delivery, payload in batches:
             message = render.schedule_message(delivery.id, payload, view.t, self._messenger.escape)
-            if not await self._sender.send(connection, delivery, message):
+            # 일시 실패는 그 묶음만 버리고 다음으로. 막혔으면 더 보낼 수 없다.
+            if await self._sender.send(connection, delivery, message) == "blocked":
                 return
 
     # ── 2. 빈 시간 추천 ──
@@ -160,6 +161,7 @@ class ChatTickUseCase:
             "until_at": gap[1].isoformat(),
             "title": picked.title,
             "when": render.span(*picked.slot, view.tz) if picked.slot else "",
+            "slot": [x.isoformat() for x in picked.slot] if picked.slot else None,
             "overdue": picked.kind == "overdue",
         }
         delivery = self._delivery(connection, "free_slot", now, payload)

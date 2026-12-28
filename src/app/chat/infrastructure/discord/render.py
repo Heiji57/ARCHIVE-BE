@@ -25,7 +25,7 @@ _STYLE = {"primary": 1, "secondary": 2, "success": 3, "danger": 4}
 _LINK_STYLE = 5
 _MARKDOWN = re.compile(r"([\\`*_~|>#\[\]()<\-])")
 _WWW = re.compile(r"(?i)\b(www)\.")
-_INVITE = re.compile(r"(?i)\b(discord)\.(gg|com|me|io)\b")
+_INVITE = re.compile(r"(?i)\b(discord(?:app)?)\.(gg|com|me|io)\b")
 _ZWSP = "\u200b"
 
 

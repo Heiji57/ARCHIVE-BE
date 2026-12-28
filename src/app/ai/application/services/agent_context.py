@@ -14,7 +14,7 @@ from app.ai.application.ports import (
 )
 from app.ai.domain.models.conversation import ChatMessage
 from app.ai.domain.repositories.repository import IProposalRepository
-from app.ai.domain.services.untrusted import Scan
+from app.ai.domain.services.untrusted import EXTERNAL_SOURCES, Scan
 from app.settings.domain.models.user_settings import UserSettings
 
 
@@ -74,6 +74,14 @@ class AgentContext:
     @property
     def lang(self) -> str:
         return lang_of(self.settings.locale)
+
+    @property
+    def hidden_origins(self) -> frozenset[str]:
+        """사람이 보지 않는 실행에 넘기지 않는 할 일·회고 출처. 고정 프롬프트 차례(메신저 회고
+        알림 — `allowed_tools`)는 커밋을 직접 읽으므로 같은 신뢰인 `ai_commit` 은 읽는다."""
+        if self.allowed_tools is None:
+            return EXTERNAL_SOURCES
+        return EXTERNAL_SOURCES - {"ai_commit"}
 
     @property
     def restricted(self) -> bool:
