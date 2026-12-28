@@ -12,6 +12,7 @@ from app.todo.domain.models.todo import Todo
 from app.todo.domain.models.value_objects import TaskStatus
 from app.todo.domain.repositories.repository import ITodoRepository
 from app.todo.domain.utils.recurrence import (
+    compute_instance_due,
     compute_instance_end,
     compute_instance_start,
     generate_slots_from,
@@ -126,7 +127,7 @@ class UpdateTodoUseCase:
             original_start_time=inst_start,
             master_google_event_id=master.google_event_id,
             tags=master.tags,
-            due_date_key=master.due_date_key,
+            due_date_key=compute_instance_due(master.due_date_key, master.date_key, slot_date),
             calendar_id=master.calendar_id,
             external_origin=master.external_origin,
         )
@@ -199,6 +200,11 @@ class UpdateTodoUseCase:
             new_start = compute_instance_start(master.start_time, master.date_key, from_slot)
             new_end = compute_instance_end(master.end_time, master.date_key, from_slot)
         field_source = source or master
+        # 예전에 실체화된 예외 row 는 base 마감을 그대로 복사해 할 날짜보다 앞설 수 있다
+        # — 그 간격을 새 시리즈로 번지게 하지 않고 master 의 간격을 쓴다.
+        due_source = field_source
+        if due_source.due_date_key and due_source.due_date_key < due_source.date_key:
+            due_source = master
         # 새 시리즈는 기존 규칙을 (종료일 없이) 그대로 이어받는다 — 위에서 until 만 잘린
         # master.recurrence_rule 기준. 규칙이 없는 비정상 master 면 매일 반복으로 폴백.
         new_rule = (
@@ -223,7 +229,9 @@ class UpdateTodoUseCase:
             updated_at=now,
             recurrence_rule=new_rule,
             tags=field_source.tags,
-            due_date_key=field_source.due_date_key,
+            due_date_key=compute_instance_due(
+                due_source.due_date_key, due_source.date_key, from_slot
+            ),
             calendar_id=field_source.calendar_id,
             external_origin=field_source.external_origin or master.external_origin,
         )
