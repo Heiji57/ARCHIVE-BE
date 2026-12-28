@@ -31,6 +31,7 @@ MAX_OVERDUE = 10
 MAX_FREE_SLOT = 3
 MAX_COMMIT_MATCH = 3
 _SLOT_GRANULARITY = timedelta(minutes=15)
+_GAP_GRANULARITY = timedelta(minutes=5)  # 메신저의 "지금부터" 빈 구간
 DEFER_THRESHOLD = 2  # 이만큼 뒤로 미룬 일은 "내려놓기"를 먼저 권한다
 _URGENCY_DAYS = 14
 
@@ -167,12 +168,13 @@ def best_free_slot(
     length: timedelta,
     not_before: datetime | None = None,
     score: Callable[[datetime, datetime], float] | None = None,
+    step: timedelta = _SLOT_GRANULARITY,
 ) -> tuple[datetime, datetime] | None:
     """busy 와 겹치지 않는 길이 `length` 칸 중 score 가 가장 큰 것(같으면 이른 것).
 
     score 가 없으면 가장 이른 칸 — `find_free_slots` 의 한 칸과 같다.
     """
-    cursor = _ceil(max(work_start, not_before or work_start), _SLOT_GRANULARITY)
+    cursor = _ceil(max(work_start, not_before or work_start), step)
     best: tuple[datetime, datetime] | None = None
     best_score = float("-inf")
     while cursor + length <= work_end:
@@ -183,7 +185,7 @@ def best_free_slot(
             value = score(cursor, end)
             if value > best_score:
                 best, best_score = (cursor, end), value
-        cursor += _SLOT_GRANULARITY
+        cursor += step
     return best
 
 
@@ -216,6 +218,11 @@ def free_slot_suggestions(
     ]
     candidates = [x for x in todos if x.is_open and x.start_time is None]
     out: list[SuggestionCandidate] = []
+    step, not_before = _SLOT_GRANULARITY, now
+    if until is not None:
+        # 시작은 지금보다 **뒤**의 5분 경계 — 정각에 돌아도 누를 시간이 남게.
+        step = _GAP_GRANULARITY
+        not_before = now + timedelta(microseconds=1) if now else None
     for todo in candidates:
         if len(out) >= MAX_FREE_SLOT:
             break
@@ -227,7 +234,7 @@ def free_slot_suggestions(
         length = timedelta(minutes=minutes)
         if until is not None:
             work_end = min(work_end, until)
-            first = _ceil(max(work_start, now or work_start).astimezone(UTC), _SLOT_GRANULARITY)
+            first = _ceil(max(work_start, not_before or work_start).astimezone(UTC), step)
             length = min(length, work_end.astimezone(UTC) - first)
             if length <= timedelta(0):
                 break
@@ -246,8 +253,9 @@ def free_slot_suggestions(
             work_end.astimezone(UTC),
             busy,
             length,
-            not_before=now.astimezone(UTC) if now else None,
+            not_before=not_before.astimezone(UTC) if not_before else None,
             score=score,
+            step=step,
         )
         if found is None:
             continue

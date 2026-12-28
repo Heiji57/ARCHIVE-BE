@@ -239,6 +239,25 @@ def test_draft_quote_is_readable_and_stays_neutralised():
     assert "](" not in text and "https://" not in text  # 링크는 그대로 무력화
 
 
+def test_draft_quote_keeps_code_like_text_as_written():
+    content = (
+        "- `__init__.py` 와 __slots__, a**b**c, src/**/x/** 수정\n"
+        "- **`a**b`** 확인 `@everyone` [x](https://y.test)\n"
+        "```\n# 주석 __name__\n- **kwargs**\n```"
+    )
+    plain = "• __init__.py 와 __slots__, a**b**c, src/**/x/** 수정"
+    text, _ = render.quote(content, lambda x: x)
+    assert text.split("\n") == [
+        f"> {plain}",
+        "> • a**b 확인 @everyone [x](https://y.test)",
+        "> # 주석 __name__",
+        "> - **kwargs**",
+    ]
+    escaped, _ = render.quote(content, escape)
+    assert "\\_\\_init\\_\\_.py" in escaped  # 화면에는 __init__.py
+    assert "](" not in escaped and "https://" not in escaped
+
+
 def test_only_the_fixed_prompt_turn_reads_ai_commit():
     base = dict(
         user_id="u", conversation_id=None, settings=UserSettings.default("u"),

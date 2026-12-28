@@ -24,7 +24,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 import app.shared.infrastructure.database.models  # noqa: F401  (FK 대상 테이블 등록)
 from app.ai.application.ports import ChatModelPort, CommitPort
 from app.ai.application.use_cases.proposals import ProposalsUseCase
-from app.ai.application.use_cases.suggestions import GetSuggestionsUseCase
+from app.ai.application.use_cases.suggestions import (
+    ApplySuggestionUseCase,
+    GetSuggestionsUseCase,
+)
 from app.ai.application.use_cases.usage import AiUsageService
 from app.ai.domain.exceptions.exceptions import (
     AiProposalConfirmRequiredException,
@@ -575,7 +578,7 @@ async def test_free_slot_never_suggests_a_time_outside_the_gap(world):
     await world.todo("todo_block1", "회의", at(9, 30), minutes=30)
     await world.tick(at(9, 1))  # 30분 구간 — 남은 시간에 맞춰 줄인다
     [message] = world.sent
-    assert "09:15–09:30" in message.text
+    assert "09:05–09:30" in message.text
 
 
 async def test_free_slot_button_reschedules_a_passed_slot(world):
@@ -997,10 +1000,10 @@ async def test_slot_time_set_on_a_recurring_todo_is_not_reminded(world):
     await _recurring(world, "todo_c1", "문서 정리", None)
     await world.tick(at(9, 1))
     [message] = world.sent
-    outcome = await world.click(message, "slot", at(9, 5))
+    outcome = await world.click(message, "slot", at(9, 1))
     assert outcome.reply.kind == "update", outcome.reply.message.text
     await world.only(schedule_enabled=True)
-    await world.tick(at(9, 10))  # 09:15 시작이 알림 대상인 시각
+    await world.tick(at(9, 2))  # 09:05 시작이 알림 대상인 시각
     assert world.sent == []
 
 
@@ -1021,6 +1024,7 @@ async def test_move_to_today_clicked_the_next_day_moves_to_that_day(world):
         "UPDATE todos SET status = 'done' WHERE id = 'todo_c1'",
         "UPDATE todos SET start_time = '2027-03-01T06:00:00Z',"
         " end_time = '2027-03-01T07:00:00Z', timezone = 'Asia/Seoul' WHERE id = 'todo_c1'",
+        "UPDATE todos SET date_key = '2027-03-05' WHERE id = 'todo_c1'",
     ],
 )
 async def test_old_slot_button_keeps_what_the_user_changed(world, change):
@@ -1029,31 +1033,32 @@ async def test_old_slot_button_keeps_what_the_user_changed(world, change):
     await world.tick(at(9, 1))
     [message] = world.sent
     await world.sql(change)
-    query = "SELECT status, start_time, end_time FROM todos WHERE id = 'todo_c1'"
+    query = "SELECT status, date_key, start_time, end_time FROM todos WHERE id = 'todo_c1'"
     before = await world.sql(query)
     outcome = await world.click(message, "slot", at(9, 5))
     assert outcome.reply.kind == "private" and "이미 처리" in outcome.reply.message.text
     assert await world.sql(query) == before
 
 
+@pytest.mark.parametrize("delay", [0, 4])
 @pytest.mark.parametrize(("gap", "end"), [(30, (9, 30)), (45, (9, 45)), (60, (10, 0))])
-async def test_short_gap_gets_a_shorter_suggestion_that_applies_as_shown(world, gap, end):
+async def test_short_gap_gets_a_shorter_suggestion_that_applies_as_shown(world, gap, end, delay):
     await world.only(free_slot_enabled=True)
     await world.todo("todo_c1", "문서 정리")  # 기본 길이 60분
     await world.todo("todo_block", "회의", at(9) + timedelta(minutes=gap), minutes=30)
-    await world.tick(at(9, 3))  # 구간이 시작되고 몇 분 뒤
+    await world.tick(at(9, delay))  # 구간이 시작되고 0~4분 뒤
     [message] = world.sent
-    shown = f"09:15–{end[0]:02d}:{end[1]:02d}"
+    shown = f"09:05–{end[0]:02d}:{end[1]:02d}"  # 30분 구간이면 25분
     assert shown in message.text
     # 그사이 앱이 추천을 다시 계산해(기본 길이) 저장해도 메시지의 시각이 적용된다.
     await world.get(GetSuggestionsUseCase, lambda uc: uc.execute(_USER, _DAY, now=at(9, 5)))
-    outcome = await world.click(message, "slot", at(9, 10))
+    outcome = await world.click(message, "slot", at(9, 5))
     assert outcome.reply.kind == "update", outcome.reply.message.text
     assert shown in outcome.reply.message.text
     [(start, stop)] = await world.sql(
         "SELECT start_time, end_time FROM todos WHERE id = 'todo_c1'"
     )
-    assert (start, stop) == (at(9, 15), at(*end))
+    assert (start, stop) == (at(9, 5), at(*end))
 
 
 async def test_late_click_on_a_shortened_slot_stays_inside_the_gap(world):
@@ -1193,3 +1198,60 @@ async def test_todo_origin_only_moves_to_lower_trust(world):
     assert await mark("ai_commit") == "ai_commit"
     assert await mark("ai_tainted") == "ai_tainted"
     assert await mark("ai_commit") == "ai_tainted"
+
+
+async def _app_card(world: World) -> str:
+    """앱이 09:00–10:00 칸을 보여 준 상태. 추천 id 를 돌려준다."""
+    await world.only(free_slot_enabled=True)
+    await world.todo("todo_c1", "문서 정리")
+    [card] = await world.get(
+        GetSuggestionsUseCase, lambda uc: uc.execute(_USER, _DAY, now=at(8, 50))
+    )
+    assert datetime.fromisoformat(card.payload["slot"]["start"]) == at(9)
+    return card.id
+
+
+async def _app_apply(world: World, suggestion_id: str) -> tuple[datetime, datetime]:
+    await world.get(
+        ApplySuggestionUseCase, lambda uc: uc.execute(_USER, suggestion_id, now=at(9))
+    )
+    [(start, end)] = await world.sql(
+        "SELECT start_time, end_time FROM todos WHERE id = 'todo_c1'"
+    )
+    return start, end
+
+
+async def test_app_card_time_survives_the_messenger_suggestion(world):
+    card = await _app_card(world)
+    await world.tick(at(9, 1))
+    assert "09:05–10:05" in world.sent[0].text
+    assert await _app_apply(world, card) == (at(9), at(10))
+
+
+async def test_app_card_time_survives_a_messenger_apply_and_undo(world):
+    card = await _app_card(world)
+    await world.tick(at(9, 1))
+    [message] = world.sent
+    await world.click(message, "slot", at(9, 2))
+    [(status, start)] = await world.sql(
+        "SELECT s.status, t.start_time FROM ai_suggestions s, todos t"
+        " WHERE s.id = :s AND t.id = 'todo_c1'",
+        s=card,
+    )
+    assert (status, start) == ("applied", at(9, 5))  # 앱 추천에 반영
+    await world.click(message, "slotundo", at(9, 3))
+    [(status, start)] = await world.sql(
+        "SELECT s.status, t.start_time FROM ai_suggestions s, todos t"
+        " WHERE s.id = :s AND t.id = 'todo_c1'",
+        s=card,
+    )
+    assert (status, start) == ("shown", None)
+    assert await _app_apply(world, card) == (at(9), at(10))
+
+
+async def test_messenger_skip_is_reflected_in_the_app(world):
+    card = await _app_card(world)
+    await world.tick(at(9, 1))
+    await world.click(world.sent[0], "skip", at(9, 2))
+    [(status,)] = await world.sql("SELECT status FROM ai_suggestions WHERE id = :s", s=card)
+    assert status == "dismissed"

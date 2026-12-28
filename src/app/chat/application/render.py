@@ -111,21 +111,44 @@ def proposal_line(
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
 _BULLET = re.compile(r"^[-*+]\s+(\[[ xX]\]\s+)?")
-_EMPHASIS = re.compile(r"\*\*|__|`")
+_FENCE = re.compile(r"^(```|~~~)")
+_CODE = re.compile(r"(`+)(.+?)(?<!`)\1(?!`)")
+# 낱말 앞에서 열고 낱말 밖에서 닫는 `**굵게**` 만. `__init__`·`a**b**c`·`src/**` 의 기호는 글자다.
+_BOLD = re.compile(r"(?<!\S)\*\*(?=[^\s*/])(.+?)(?<=[^\s*/])\*\*(?![A-Za-z0-9_*/])")
+
+
+def _plain(text: str) -> str:
+    """굵게 표시와 코드 표시를 벗긴다 — 백틱 안의 글자는 그대로."""
+    codes: list[str] = []
+
+    def keep(match: re.Match[str]) -> str:
+        codes.append(match[2])
+        return f"\0{len(codes) - 1}\0"
+
+    text = _BOLD.sub(r"\1", _CODE.sub(keep, text.replace("\0", "")))
+    return re.sub("\0(\\d+)\0", lambda m: codes[int(m[1])], text)
 
 
 def quote(content: str, escape: Escape) -> tuple[str, bool]:
     """초안 인용 — 제목은 굵게, 목록은 점으로, 빈 칸 안내와 빈 제목은 뺀다. 글은 모두 escape."""
     rows: list[tuple[int, str]] = []  # (제목 수준, 글) — 본문은 0
+    fenced = False
     for raw in content.strip().split("\n"):
         text = raw.strip()
+        if _FENCE.match(text):
+            fenced = not fenced
+            continue
+        if fenced:  # 코드 블록 안은 손대지 않는다
+            if text:
+                rows.append((0, raw.rstrip()))
+            continue
         if not text or text in PLACEHOLDER.values():
             continue
         heading = _HEADING.match(text)
         if heading:
-            rows.append((len(heading[1]), _EMPHASIS.sub("", heading[2]).strip()))
+            rows.append((len(heading[1]), _plain(heading[2]).strip()))
         else:
-            rows.append((0, _EMPHASIS.sub("", _BULLET.sub("• ", text))))
+            rows.append((0, _plain(_BULLET.sub("• ", text))))
     lines: list[str] = []
     for i, (level, text) in enumerate(rows):
         if not level:

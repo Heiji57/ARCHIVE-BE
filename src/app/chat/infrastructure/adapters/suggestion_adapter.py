@@ -60,6 +60,8 @@ class ChatSuggestionAdapter:
         until: datetime,
         exclude_todo_ids: set[str],
     ) -> ChatSuggestion | None:
+        picked: list[SuggestionCandidate] = []
+
         def show(candidates: list[SuggestionCandidate]) -> SuggestionCandidate | None:
             # "지금부터 until 까지 비어 있어요" 와 어긋나는 칸(구간 밖)은 보여 주지 않는다.
             open_ = [
@@ -70,14 +72,16 @@ class ChatSuggestionAdapter:
             for kind in _ACTION:  # 빈 칸 먼저, 없으면 지난 마감
                 for c in open_:
                     if c.kind == kind:
+                        picked.append(c)
                         return c
             return None
 
         found = await self._get.execute(user_id, day, now=now, show=show, until=until)
         if not found:
             return None
-        s = found[0]
-        return ChatSuggestion(s.id, s.kind, s.todo_id, s.payload["title"], _slot(s))
+        # 시각은 저장 행이 아니라 고른 후보의 것 — 행의 시각은 앱 카드가 쓴다.
+        s, c = found[0], picked[0]
+        return ChatSuggestion(s.id, s.kind, s.todo_id, c.title, c.slot)
 
     async def apply(
         self,
@@ -95,15 +99,22 @@ class ChatSuggestionAdapter:
             raise SlotUnavailableError("already")  # 앱에서 이미 적용했거나 넘겼다
         settings, tz = await self._svc.context(user_id)
         await self._check_still_open(user_id, s, now.astimezone(tz).date())
+        # 메신저가 적용하는 값은 이번 적용에만 넘긴다 — 저장 행(앱 카드)의 값은 두고 상태만 바뀐다.
         slot = None
+        override: dict[str, str] = {}
         if s.kind == "free_slot":
             slot = shown or _slot(s)
             if slot is not None:
                 slot = await self._fit(user_id, s, slot, now, until, settings, tz)
+                override = {
+                    "start_time": slot[0].isoformat(),
+                    "end_time": slot[1].isoformat(),
+                    "timezone": str(tz),
+                }
         else:
-            await self._move_to_today(user_id, s, now.astimezone(tz).date())
+            override = _move_to(s, now.astimezone(tz).date())
         applied = await self._apply.execute(
-            user_id, suggestion_id, now=now, action_code=_ACTION[s.kind]
+            user_id, suggestion_id, now=now, action_code=_ACTION[s.kind], override=override
         )
         return _result(applied, slot)
 
@@ -114,23 +125,11 @@ class ChatSuggestionAdapter:
         if todo is None or await self._chat_todos.get(user_id, s.todo_id) is None:
             raise SlotUnavailableError("deleted")
         if s.kind == "free_slot":
-            handled = todo.start_time is not None
+            handled = todo.start_time is not None or todo.date_key != s.date_key
         else:
             handled = (todo.due_date_key or todo.date_key) >= today.isoformat()
         if todo.status in ("done", "cancelled") or handled:
             raise SlotUnavailableError("already")
-
-    async def _move_to_today(self, user_id: str, s: Suggestion, today: date) -> None:
-        """'오늘로' 는 누른 날의 오늘 — 어제 만든 추천이면 값을 다시 만든다."""
-        iso = today.isoformat()
-        actions = [
-            {**a, "patch": {k: iso for k in a["patch"]}} if a.get("code") == "to_today" else a
-            for a in s.payload.get("actions", [])
-        ]
-        if actions != s.payload.get("actions", []):
-            await self._svc.repo.update_payload_if_shown(
-                s.id, user_id, {**s.payload, "actions": actions}
-            )
 
     async def _fit(
         self,
@@ -162,15 +161,6 @@ class ChatSuggestionAdapter:
                 continue
             if t.status != "cancelled" and t.start_time < end and start < t.end_time:
                 raise SlotUnavailableError("slot_taken")
-        if (start, end) != _slot(s):
-            iso = {"start": start.isoformat(), "end": end.isoformat()}
-            patch = {"start_time": iso["start"], "end_time": iso["end"], "timezone": str(tz)}
-            actions = [
-                {**a, "patch": patch} if a.get("code") == "schedule" else a
-                for a in s.payload.get("actions", [])
-            ]
-            payload = {**s.payload, "slot": iso, "actions": actions}
-            await self._svc.repo.update_payload_if_shown(s.id, user_id, payload)
         return start, end
 
     async def dismiss(self, user_id: str, suggestion_id: str) -> None:
@@ -182,6 +172,14 @@ class ChatSuggestionAdapter:
             raise AiSuggestionNotFoundException()
         await self._undo.execute(user_id, suggestion_id)
         return _result(before, None)
+
+
+def _move_to(s: Suggestion, today: date) -> dict[str, str]:
+    """'오늘로' 는 누른 날의 오늘 — 어제 만든 추천이면 저장된 날짜 대신 오늘."""
+    for action in s.payload.get("actions", []):
+        if action.get("code") == "to_today":
+            return {k: today.isoformat() for k in action["patch"]}
+    return {}
 
 
 def _check_work_hours(

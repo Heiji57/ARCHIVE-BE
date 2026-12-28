@@ -147,6 +147,9 @@ class GetSuggestionsUseCase:
             if prev is not None and prev.status != "shown":
                 continue  # 넘겼거나 이미 적용한 추천은 다시 내지 않는다
             payload = _payload(c)
+            if prev is not None and show is not None:
+                # 메신저는 있는 행의 값(앱 카드가 보여 준 시각)을 덮지 않는다 — 숨김 표시만 지운다.
+                payload = {k: v for k, v in prev.payload.items() if k != "hidden"}
             if prev is None:
                 # 같은 날을 동시에 두 번 불러도 한 행 — 늦은 쪽은 먼저 들어간 행을 받는다.
                 new_id = generate_id("sugg")
@@ -265,10 +268,12 @@ class ApplySuggestionUseCase:
         action_index: int | None = None,
         now: datetime | None = None,
         action_code: str | None = None,
+        override: dict[str, Any] | None = None,
     ) -> Suggestion:
         """`action_code` 로 고른다(학습으로 버튼 순서가 바뀔 수 있어 위치보다 안전하다).
 
         둘 다 주면 그 위치의 code 가 같아야 한다 — 오래된 화면의 위치로 다른 행동을 적용하지 않게.
+        `override`(메신저)는 이번 적용에서만 행동의 값을 바꾼다(저장된 payload 는 그대로).
         """
         suggestion = await _get(self._svc.repo, user_id, suggestion_id)
         if suggestion.status != "shown":
@@ -284,13 +289,15 @@ class ApplySuggestionUseCase:
         if not 0 <= action_index < len(actions):
             raise AiSuggestionActionInvalidException("Unknown action.")
         action = actions[action_index]
-        patch = action.patch
+        patch = {**action.patch, **(override or {})}
 
         current = await self._svc.todos.get(user_id, suggestion.todo_id)
         if current is None:
             raise AiSuggestionNotFoundException("The todo no longer exists.")
         if suggestion.kind == "free_slot":
-            await self._check_slot_still_free(user_id, suggestion, now or datetime.now(UTC))
+            await self._check_slot_still_free(
+                user_id, suggestion, now or datetime.now(UTC), override
+            )
         applied: dict[str, Any]
         if action.code == "drop":
             # 내려놓기 — 휴지통으로(30일 안에 되살릴 수 있다). 반복 회차는 규칙이 이 버튼을 안 만든다.
@@ -322,13 +329,19 @@ class ApplySuggestionUseCase:
         return saved
 
     async def _check_slot_still_free(
-        self, user_id: str, suggestion: Suggestion, now: datetime
+        self,
+        user_id: str,
+        suggestion: Suggestion,
+        now: datetime,
+        override: dict[str, Any] | None = None,
     ) -> None:
         """추천을 만든 뒤 지나갔거나 다른 일이 들어온 칸이면 적용하지 않는다.
 
         다시 불러 새 칸을 받게 한다.
         """
         slot = suggestion.payload.get("slot") or {}
+        if override and "start_time" in override:
+            slot = {"start": override["start_time"], "end": override["end_time"]}
         start, end = datetime.fromisoformat(slot["start"]), datetime.fromisoformat(slot["end"])
         if start < now:
             raise AiSuggestionActionInvalidException("The slot has passed.")
