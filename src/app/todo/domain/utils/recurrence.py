@@ -277,6 +277,19 @@ def compute_instance_end(base_end: datetime | None, base_date_key: str, slot_dat
     return base_end + timedelta(days=offset.days)
 
 
+def compute_instance_due(
+    base_due: str | None, base_date_key: str, slot_date: str
+) -> str | None:
+    """base 의 마감일을 슬롯 날짜로 평행이동해 반환 (할 날짜~마감 간격 유지).
+
+    그대로 물려주면 뒤 회차의 마감이 할 날짜보다 앞서 처음부터 지난 일로 보인다.
+    """
+    if base_due is None:
+        return None
+    offset = date.fromisoformat(slot_date) - date.fromisoformat(base_date_key)
+    return (date.fromisoformat(base_due) + offset).isoformat()
+
+
 def make_virtual(base: "Todo", slot_date: str) -> "Todo":
     """base + slot_date 로 가상 인스턴스(DB 미저장) 생성.
 
@@ -308,7 +321,7 @@ def make_virtual(base: "Todo", slot_date: str) -> "Todo":
         original_start_time=inst_start,
         master_google_event_id=base.google_event_id,
         tags=list(base.tags),
-        due_date_key=base.due_date_key,
+        due_date_key=compute_instance_due(base.due_date_key, base.date_key, slot_date),
         calendar_id=base.calendar_id,
         external_origin=base.external_origin,  # 회차도 base 의 출처(초대 일정이면 그대로)
         # GCal push — 가상 인스턴스는 base 와 동일한 push 상태를 노출하지 않는다

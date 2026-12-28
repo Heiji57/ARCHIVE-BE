@@ -30,7 +30,11 @@ from app.shared.infrastructure.config.oauth import GoogleCalendarConfig
 from app.todo.domain.models.todo import Todo
 from app.todo.domain.models.value_objects import TaskStatus
 from app.todo.domain.repositories.repository import ITodoRepository
-from app.todo.domain.utils.recurrence import compute_instance_start, rrule_to_rule
+from app.todo.domain.utils.recurrence import (
+    compute_instance_due,
+    compute_instance_start,
+    rrule_to_rule,
+)
 
 _log = structlog.get_logger(__name__)
 
@@ -386,7 +390,7 @@ class SyncCalendarEventsUseCase:
                 master_google_event_id=base.google_event_id,
                 google_event_id=raw.google_event_id,
                 tags=list(base.tags),
-                due_date_key=base.due_date_key,
+                due_date_key=compute_instance_due(base.due_date_key, base.date_key, date_key),
                 calendar_id=base.calendar_id,
                 external_origin=base.external_origin,  # 회차는 base 의 출처를 잇는다
             )
