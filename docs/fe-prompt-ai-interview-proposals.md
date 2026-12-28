@@ -24,7 +24,7 @@
 ## 1. 계약 가져오기
 
 1. 백엔드의 `api.yaml` 을 `my-app/api.yaml` 로 복사한다.
-   위치: `/home/minsu/orca/workspaces/ARCHIVE-BE/sturgeon/api.yaml` (백엔드 브랜치 `Heiji57/ai-retro-interview`).
+   위치: 백엔드 저장소(`ARCHIVE-BE`) `develop` 브랜치의 `api.yaml` (`git show origin/develop:api.yaml`).
    FE 사본은 이전 백엔드 변경 일부도 빠져 있어 AI 밖의 차이도 조금 나온다. 정상이다.
 2. `pnpm gen:api` 로 `schema.d.ts` 를 다시 만들고, 타입 오류가 나는 곳을 고친다.
 

@@ -13,7 +13,7 @@
 ## 1. 계약 가져오기
 
 백엔드의 `api.yaml` 을 `my-app/api.yaml` 로 다시 복사하고 `pnpm gen:api` 를 돌린다.
-위치: `/home/minsu/orca/workspaces/ARCHIVE-BE/sturgeon/api.yaml` (백엔드 브랜치 `Heiji57/ai-retro-interview`).
+위치: 백엔드 저장소(`ARCHIVE-BE`) `develop` 브랜치의 `api.yaml` (`git show origin/develop:api.yaml`).
 이 문서와 `api.yaml` 이 다르면 멈추고 보고한다.
 
 ## 2. 새 제안 종류
