@@ -13,8 +13,9 @@
 ## 0. 지킬 것
 
 - 계약의 기준은 `api.yaml` 이다. 없는 필드를 지어내지 않는다. 이 문서와 `api.yaml` 이 다르면 멈추고 보고한다.
-- AI 가 쓴 글(질문, 보기, 제안 요약·제목, 회고 본문, 저장소 이름)은 **전부 `PlainText`** 로 그린다.
-  마크다운 렌더러·`dangerouslySetInnerHTML`·링크 자동 변환을 쓰지 않는다(프롬프트 주입 방어).
+- AI 가 쓴 글 중 질문, 보기, 제안 항목 제목, 저장소·폴더·태그 이름, `toolCalls`, 회고 전후 비교는 `PlainText` 로 그린다.
+  답, 제안 요약, 회고 본문은 기본 서식(굵게·기울임·코드·제목·목록·인용·구분선·표)만 살려 그린다.
+  어느 쪽이든 이미지·링크·HTML 은 그리지 않고 `dangerouslySetInnerHTML`·링크 자동 변환을 쓰지 않는다(프롬프트 주입 방어).
 - `confirmUntrusted: true` 는 사용자가 경고 창에서 직접 확인했을 때만 보낸다. 409 를 받았다고 자동으로 붙여 다시 보내지 않는다.
 - 런타임 라이브러리를 추가하지 않는다. diff 도 직접 쓴다.
 - 모든 문구는 i18n(ko/en) 키로 둔다: `integrationKeys.ts` + `locales/integration/{ko,en}.ts`.
@@ -23,7 +24,7 @@
 ## 1. 계약 가져오기
 
 1. 백엔드의 `api.yaml` 을 `my-app/api.yaml` 로 복사한다.
-   위치: `/home/minsu/orca/workspaces/ARCHIVE-BE/sturgeon/api.yaml` (백엔드 브랜치 `Heiji57/ai-retro-interview`).
+   위치: 백엔드 저장소(`ARCHIVE-BE`) `develop` 브랜치의 `api.yaml` (`git show origin/develop:api.yaml`).
    FE 사본은 이전 백엔드 변경 일부도 빠져 있어 AI 밖의 차이도 조금 나온다. 정상이다.
 2. `pnpm gen:api` 로 `schema.d.ts` 를 다시 만들고, 타입 오류가 나는 곳을 고친다.
 

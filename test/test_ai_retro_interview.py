@@ -15,7 +15,7 @@ from app.ai.application.services.agent import AgentContext, history_messages, ru
 from app.ai.application.services.tools import RETRO_TURN, available
 from app.ai.domain.models.agent import ModelTurn, ToolCall
 from app.ai.domain.models.conversation import ChatMessage
-from app.ai.domain.services.retro_interview import skip_said
+from app.ai.domain.services.retro_interview import compose_text, skip_said
 from app.ai.domain.services.retro_template import (
     UnknownHeadingError,
     fill_template,
@@ -148,6 +148,18 @@ def test_edit_keeps_the_users_links_and_characters():
 def test_edit_refuses_when_a_broken_tag_would_swallow_kept_lines():
     with pytest.raises(ValueError):
         clean_edit("<a\n내 글\n>", "내 글", tainted=False)
+
+
+def test_question_numbers_start_after_a_blank_line():
+    # CommonMark 는 1 이 아닌 번호가 바로 앞 문단을 끊지 못해 날짜 제목과 한 문단으로 뭉친다.
+    questions = [
+        {"date": d, "type": "daily", "kind": "text", "question": "?", "options": []}
+        for d in ("2026-12-01", "2026-12-02")
+    ]
+    lines = compose_text({"round": 1, "questions": questions}, "ko").split("\n")
+    headers = [i for i, line in enumerate(lines) if line.startswith("**")]
+    assert len(headers) == 2
+    assert all(lines[i + 1] == "" for i in headers)
 
 
 def test_merge_whole_text_without_headings():
