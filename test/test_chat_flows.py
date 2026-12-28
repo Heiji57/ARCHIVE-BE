@@ -717,6 +717,22 @@ async def test_retro_is_not_sent_when_already_written_and_only_once(world):
     assert world.fakes.jobs.ids == [] and world.sent == []
 
 
+async def test_retro_is_not_sent_when_written_while_waiting(world):
+    await world.only(retro_enabled=True)
+    await world.tick(at(21, 30))
+    [delivery_id] = world.fakes.jobs.ids
+    await world.sql(
+        "INSERT INTO journal_entries (id, user_id, date_key, title, retro_type, content,"
+        " created_at) VALUES ('entry_chat', :u, '2027-03-01', 't', 'daily', 'x', now())",
+        u=_USER,
+    )
+    _proposing_turns(world)
+    now = at(21, 31)
+    await chat_tasks.deliver_retro(world.container, delivery_id, world.fakes.redis, now)
+    await world.tick(at(21, 45))  # 유실 대비 재전송도 하지 않는다
+    assert world.sent == []
+
+
 async def test_retro_one_click_approve_and_undo(world):
     await world.only(retro_enabled=True)
     _proposing_turns(world)

@@ -90,6 +90,12 @@ class RetroMessageUseCase:
         if connection is None:
             await self._tx.commit()
             return False
+        if not delivery.payload.get("forced") and await self._retros.exists(
+            delivery.user_id, delivery.payload["date"]
+        ):
+            # AI 차례를 기다리는 사이 회고를 썼다 — '아직 안 썼어요' 를 보내지 않는다.
+            await self._tx.commit()
+            return False
         view = await self._views.of(delivery.user_id)
         proposals = (
             await self._proposals.list_for_conversation(conversation_id) if conversation_id else []
