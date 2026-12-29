@@ -11,13 +11,18 @@
   주 시작 요일을 바꾼 직후 주는 `adjust_week_after_start_change` 로 6일/8일(빈 날이 있으면
   최대 13일) 보정한다.
 
+가입 전의 빈 기간은 만들지 않는다 — 마지막 날이 가입일(사용자 tz)보다 앞이고 요약 소스(회고,
+진행 중·완료 할 일, 쓸 수 있는 하위 요약)가 없는 기간. 가입 전 날짜로 회고를 적었으면 만든다.
+
 실행일(`last_summary_date_local`)과 PENDING 행을 먼저 커밋한 뒤 작업을 보내므로, 보내지 못하거나
 작업이 사라지면 그 회차가 빠진다. PENDING 행이 곧 '보내야 할 것' 이라, 매시간 오래된 PENDING 을
 다시 보낸다. 만들던 워커가 죽어 IN_PROGRESS 에 멈춘 것도 PENDING 으로 되돌려 함께 보낸다.
 """
 import hashlib
 import os
+from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from itertools import groupby
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -30,12 +35,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.retrospective.domain.models.retro_summary import RetroSummary
 from app.retrospective.domain.models.value_objects import SummaryStatus, SummaryType
 from app.retrospective.domain.utils.summary_period import adjust_week_after_start_change
+from app.retrospective.infrastructure.ai.strategies import SOURCE_TODO_STATUSES, usable_as_source
+from app.retrospective.infrastructure.persistence.repositories.journal_entry_repo import (
+    JournalEntryRepository,
+)
 from app.retrospective.infrastructure.persistence.repositories.retro_summary_repo import (
     RetroSummaryRepository,
 )
 from app.settings.infrastructure.persistence.models.user_settings_model import UserSettingsModel
 from app.shared.domain.utils.id import generate_id
 from app.shared.domain.utils.period import WeekStart, get_months_in_year, weeks_owned_by_month
+from app.todo.infrastructure.persistence.repositories.todo_repo import TodoRepository
 from app.user.infrastructure.persistence.models.user_model import UserModel
 from app.worker.celery_app import celery_app
 from app.worker.db import get_worker_session_factory
@@ -139,17 +149,40 @@ def _reconcile_summary(
     return summary, True
 
 
+# [start, end] 안에서 요약 소스(회고·할 일)가 있는 날짜(YYYY-MM-DD)를 돌려주는 함수.
+SourceDays = Callable[[date, date], Awaitable[set[str]]]
+
+
+async def _source_days(session: AsyncSession, user_id: str, start: date, end: date) -> set[str]:
+    """주간 strategy 가 읽는 것과 같은 소스 — 회고와 진행 중·완료 할 일."""
+    entries = await JournalEntryRepository(session).find_by_period(user_id, start, end)
+    todos = await TodoRepository(session).find_by_date_range(
+        user_id, start.isoformat(), end.isoformat()
+    )
+    return {e.date_key for e in entries} | {
+        t.date_key for t in todos if t.status in SOURCE_TODO_STATUSES
+    }
+
+
+def _has_day(days: set[str], start: date, end: date) -> bool:
+    return any(start.isoformat() <= day <= end.isoformat() for day in days)
+
+
 async def _build_chain_for_user(
     summary_repo: RetroSummaryRepository,
     user_id: str,
     schedule_type: str,
     local_today: date,
-    week_start: WeekStart = "mon",
+    week_start: WeekStart,
+    signup_date: date,
+    source_days: SourceDays,
 ) -> list:
     """모든 summary 단계가 동일한 `generate_summary_task` 사용.
 
     데이터 소스 정책은 task 내부 strategy 에서 결정 (weekly=entries,
     monthly=hybrid, annual=hybrid). 따라서 dispatcher 는 fan-out 만 담당.
+
+    `signup_date` 전에 끝났고 소스가 없는 기간은 행도 작업도 만들지 않는다(있던 행도 그대로).
     """
     from app.worker.tasks.generate_summary import generate_summary_task
 
@@ -193,9 +226,22 @@ async def _build_chain_for_user(
         all_weeks = [w for weeks in weeks_by_month.values() for w in weeks]
         covered = await _covered_by_other_weeks(summary_repo, user_id, all_weeks)
 
-        for m_start, _ in months:
+        # 가입 전에 끝난 주가 있을 때만 소스를 한 번에 읽는다.
+        days: set[str] = set()
+        if any(w_end < signup_date for _, w_end in all_weeks):
+            days = await source_days(all_weeks[0][0], all_weeks[-1][1])
+        sourced_weeks = {
+            (w_start, w_end)
+            for w_start, w_end in all_weeks
+            if _has_day(days, w_start, w_end) or usable_as_source(existing_weeks.get(w_start))
+        }
+        year_has_source = False
+
+        for m_start, m_end in months:
             for w_start, w_end in weeks_by_month[m_start]:
                 if (w_start, w_end) in covered:
+                    continue
+                if w_end < signup_date and (w_start, w_end) not in sourced_weeks:
                     continue
                 week_summary, needs_save = _reconcile_summary(
                     existing_weeks.get(w_start), user_id, SummaryType.WEEKLY, w_start, w_end, now
@@ -204,12 +250,18 @@ async def _build_chain_for_user(
                     if needs_save:
                         week_summary = await summary_repo.save(week_summary)
                     _enqueue(week_summary, notify=False)
+            month_has_source = usable_as_source(existing_months.get(m_start)) or any(
+                week in sourced_weeks for week in weeks_by_month[m_start]
+            )
+            year_has_source = year_has_source or month_has_source
+            if m_end < signup_date and not month_has_source:
+                continue
             month_summary, needs_save = _reconcile_summary(
                 existing_months.get(m_start),
                 user_id,
                 SummaryType.MONTHLY,
                 m_start,
-                _month_end(m_start),
+                m_end,
                 now,
             )
             if month_summary:
@@ -217,6 +269,8 @@ async def _build_chain_for_user(
                     month_summary = await summary_repo.save(month_summary)
                 _enqueue(month_summary, notify=False)
 
+        if date(year, 12, 31) < signup_date and not year_has_source:
+            return tasks
         annual_summary, needs_save = _reconcile_summary(
             existing_annual, user_id, SummaryType.ANNUAL, date(year, 1, 1), date(year, 12, 31), now
         )
@@ -231,14 +285,30 @@ async def _build_chain_for_user(
         m_end = last_month_last_day
         month_weeks = weeks_owned_by_month(m_start.year, m_start.month, week_start)
         covered = await _covered_by_other_weeks(summary_repo, user_id, month_weeks)
+        sourced_weeks = set()
+        if m_end < signup_date or any(w_end < signup_date for _, w_end in month_weeks):
+            days = await source_days(month_weeks[0][0], month_weeks[-1][1])
+            existing = await summary_repo.find_by_periods(
+                user_id, SummaryType.WEEKLY, [w_start for w_start, _ in month_weeks]
+            )
+            usable_starts = {s.period_start for s in existing if usable_as_source(s)}
+            sourced_weeks = {
+                (w_start, w_end)
+                for w_start, w_end in month_weeks
+                if _has_day(days, w_start, w_end) or w_start in usable_starts
+            }
         for w_start, w_end in month_weeks:
             if (w_start, w_end) in covered:
+                continue
+            if w_end < signup_date and (w_start, w_end) not in sourced_weeks:
                 continue
             week_summary = await _get_or_create_summary(
                 summary_repo, user_id, SummaryType.WEEKLY, w_start, w_end
             )
             if week_summary:
                 _enqueue(week_summary, notify=False)
+        if m_end < signup_date and not sourced_weeks:
+            return tasks
         month_summary = await _get_or_create_summary(
             summary_repo, user_id, SummaryType.MONTHLY, m_start, m_end
         )
@@ -254,7 +324,9 @@ async def _build_chain_for_user(
         adjusted = adjust_week_after_start_change(
             week_begin, week_end, previous.period_end if previous else None
         )
-        if adjusted is not None:
+        if adjusted is not None and (
+            adjusted[1] >= signup_date or _has_day(await source_days(*adjusted), *adjusted)
+        ):
             week_summary = await _get_or_create_summary(
                 summary_repo, user_id, SummaryType.WEEKLY, *adjusted
             )
@@ -281,15 +353,6 @@ async def _covered_by_other_weeks(
             for s in existing
         )
     }
-
-
-def _month_end(month_start: date) -> date:
-    import calendar
-    return date(
-        month_start.year,
-        month_start.month,
-        calendar.monthrange(month_start.year, month_start.month)[1],
-    )
 
 
 async def _resend_stale_pending(
@@ -337,6 +400,7 @@ async def dispatch_summaries_for_tz_task() -> None:
                 UserSettingsModel.auto_summary_monthly,
                 UserSettingsModel.auto_summary_yearly,
                 UserSettingsModel.week_start,
+                UserModel.created_at,
             )
             .join(UserSettingsModel, UserSettingsModel.user_id == UserModel.id)
             .where(
@@ -351,7 +415,10 @@ async def dispatch_summaries_for_tz_task() -> None:
         rows = result.all()
 
     for row in rows:
-        user_id, tz_str, last_local_date, weekly_on, monthly_on, yearly_on, week_start = row
+        (
+            user_id, tz_str, last_local_date, weekly_on, monthly_on, yearly_on, week_start,
+            created_at,
+        ) = row
         try:
             tz = ZoneInfo(tz_str)
         except (ZoneInfoNotFoundError, ValueError):
@@ -389,7 +456,13 @@ async def dispatch_summaries_for_tz_task() -> None:
             async with factory.begin() as session:
                 summary_repo = RetroSummaryRepository(session)
                 chain_tasks = await _build_chain_for_user(
-                    summary_repo, user_id, schedule_type, local_today, week_start
+                    summary_repo,
+                    user_id,
+                    schedule_type,
+                    local_today,
+                    week_start,
+                    created_at.astimezone(tz).date(),
+                    partial(_source_days, session, user_id),
                 )
                 # last_summary_date_local 갱신 (DST 중복 방지)
                 settings_model = await session.get(UserSettingsModel, user_id)

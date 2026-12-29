@@ -1752,6 +1752,7 @@ celery_app.conf.beat_schedule = {
 3. `last_summary_date_local`와 현재 현지 날짜가 같으면 skip (DST fall-back 중복 방지)
 4. 현지 날짜로 schedule type 결정 (1/1 → annual, 매월 1일 → monthly, 월요일 → weekly)
 5. `auto_summary_*` 플래그와 schedule type 매칭 확인
+   - 마지막 날이 가입일(사용자 tz)보다 앞이고 소스(회고, 진행 중·완료 할 일, 쓸 수 있는 하위 요약)가 없는 기간은 요약 행도 task 도 만들지 않는다. 있던 행은 그대로이고 수동 생성은 영향이 없다.
 6. fan-out 시 사용자별 결정적 지터 적용 — `countdown = hash(user_id) % SUMMARY_JITTER_SECONDS`
 7. `last_summary_date_local` 갱신
 8. 3~24시간 된 PENDING·IN_PROGRESS 요약을 다시 보냄 — 보내지 못했거나 사라진 작업, 워커가 죽어 멈춘 것

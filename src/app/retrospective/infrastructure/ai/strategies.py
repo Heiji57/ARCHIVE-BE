@@ -82,7 +82,11 @@ async def _fetch_calendar_inputs(
     ]
 
 
-def _usable(summary: RetroSummary | None) -> bool:
+# 주간 요약의 소스가 되는 할 일 상태 — 자동 dispatcher 의 빈 기간 판정도 같은 기준을 쓴다.
+SOURCE_TODO_STATUSES = (TaskStatus.IN_PROGRESS, TaskStatus.DONE)
+
+
+def usable_as_source(summary: RetroSummary | None) -> bool:
     """상위 요약의 입력으로 쓸 수 있는 하위 요약인가 — 빈 기간 안내 문구는 입력이 아니다."""
     return (
         summary is not None
@@ -134,7 +138,7 @@ class EntriesAndTodosStrategy(SummaryStrategy):
         )
         todos = [
             t for t in todos_raw
-            if t.status in (TaskStatus.IN_PROGRESS, TaskStatus.DONE)
+            if t.status in SOURCE_TODO_STATUSES
         ]
         if not entries and not todos:
             return None
@@ -172,7 +176,7 @@ class MonthlyHybridStrategy(SummaryStrategy):
 
             # 빈 주간 요약은 없는 것으로 본다 — 그 뒤 과거 날짜로 쓴 회고가 아래 else 에서
             # 원문으로 들어간다.
-            if weekly is not None and _usable(weekly):
+            if weekly is not None and usable_as_source(weekly):
                 weekly_ts = weekly.updated_at or weekly.created_at
                 all_entries = await entry_repo.find_by_period(
                     summary.user_id, w_start, w_end
@@ -229,7 +233,7 @@ class AnnualHybridStrategy(SummaryStrategy):
                 summary.user_id, SummaryType.MONTHLY, m_start
             )
 
-            if monthly is not None and _usable(monthly):
+            if monthly is not None and usable_as_source(monthly):
                 sections.append(
                     MonthSection(
                         year=m_start.year,
@@ -244,7 +248,7 @@ class AnnualHybridStrategy(SummaryStrategy):
                     for w in await summary_repo.find_completed_in_range(
                         summary.user_id, SummaryType.WEEKLY, m_start, m_end
                     )
-                    if _usable(w)
+                    if usable_as_source(w)
                 ]
                 sections.append(
                     MonthSection(
