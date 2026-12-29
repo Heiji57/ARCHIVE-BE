@@ -232,6 +232,7 @@ class AnnualHybridStrategy(SummaryStrategy):
             if monthly is not None and _usable(monthly):
                 sections.append(
                     MonthSection(
+                        year=m_start.year,
                         month=idx,
                         monthly_summary=monthly,
                         weekly_summaries=[],
@@ -247,6 +248,7 @@ class AnnualHybridStrategy(SummaryStrategy):
                 ]
                 sections.append(
                     MonthSection(
+                        year=m_start.year,
                         month=idx,
                         monthly_summary=None,
                         weekly_summaries=weeklies,

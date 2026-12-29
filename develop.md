@@ -1743,6 +1743,8 @@ celery_app.conf.beat_schedule = {
 - Celery beat은 단일 tz 가정으로 동작 (UTC). 사용자별 다른 tz를 직접 지원하지 않음.
 - Hourly tick + 사용자 tz 비교가 코드/운영 비용 면에서 가장 단순.
 
+**기본값**: `auto_summary_weekly/monthly/yearly` 는 새 가입자부터 켜짐(055). 기존 행은 바꾸지 않았고, 설정 행이 없던 사용자에게는 꺼진 행을 만들었다.
+
 **dispatcher 흐름** (`app/worker/tasks/dispatch_summaries_for_tz.py`):
 
 1. `user_settings`에서 `auto_summary_* = true` 사용자 + `users.timezone` JOIN 조회

@@ -7094,9 +7094,17 @@ components:
       type: object
       description: >
         AI 생성 요약 마크다운 문자열.
-        사용자 템플릿이 있으면 그 블록 구조(헤딩/불릿/번호목록/체크박스/인용구 등)를 그대로 따른다.
-        템플릿이 없으면 기본 4-섹션 마크다운(## 헤딩 + 불릿 리스트)이 생성된다.
-        FE 는 Tiptap 마크다운 확장으로 렌더링한다.
+        템플릿 유무와 관계없이 맨 앞 두 줄은 `# 제목`(무엇을 한 어떤 기간인지 한 구절)과, 중요한 일
+        1~3개를 `**굵게**` 표시한 한 문장이다. FE 는 `markdown`(`editedContent` 가 있으면 그쪽)을 이
+        모양으로 읽어 리캡으로 보여 주고, 모양이 다른 글(예전 요약)은 기간 이름을 제목으로 쓴다.
+        두 줄 뒤는, 사용자 템플릿이 있으면 그 블록 구조(헤딩/불릿/번호목록/체크박스/인용구 등)를
+        그대로 따른다. 템플릿이 없으면 `##` 3-섹션이다 — 주간: 잘된 점/아쉬운 점/다음 주에, 월간:
+        이달의 성과/배운 것/다음 달에, 연간: 올해의 성과/배운 것/내년에. 섹션마다 최대 5항목, 설명은
+        두 칸 들여 쓴 `- ` 줄 하나, 마지막 섹션은 `- [ ]`. 쓸 내용이 없는 섹션은 생략한다.
+        근거가 분명한 항목 끝에는 날짜 괄호가 붙는다 — 주간 `(YYYY-MM-DD)` 그날, 월간
+        `(YYYY-MM-DD)` 그 주 시작일, 연간 `(YYYY-MM)` 그달. FE 는 괄호를 지우고 그날 회고 링크로 쓴다.
+        빈 기간의 안내 문구는 예외로 제목·목록·굵은 글씨가 없는 한 줄이다.
+        이 모양은 AI 프롬프트로 지시하는 것이라 서버가 검증하지는 않는다.
       required: [markdown]
       properties:
         markdown:
@@ -7516,9 +7524,9 @@ components:
         ]
       properties:
         locale: { type: string }
-        autoSummaryWeekly: { type: boolean }
-        autoSummaryMonthly: { type: boolean }
-        autoSummaryYearly: { type: boolean }
+        autoSummaryWeekly: { type: boolean, default: true, description: 새 가입자 기본값 true }
+        autoSummaryMonthly: { type: boolean, default: true, description: 새 가입자 기본값 true }
+        autoSummaryYearly: { type: boolean, default: true, description: 새 가입자 기본값 true }
         notificationRetentionDays: { type: integer }
         calendarAutoPushTodo:
           type: boolean

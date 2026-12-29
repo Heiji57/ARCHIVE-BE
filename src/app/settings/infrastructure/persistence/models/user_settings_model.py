@@ -14,9 +14,9 @@ class UserSettingsModel(Base):
         String, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
     )
     locale: Mapped[str] = mapped_column(String(10), nullable=False, default="ko")
-    auto_summary_weekly: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    auto_summary_monthly: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    auto_summary_yearly: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    auto_summary_weekly: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    auto_summary_monthly: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    auto_summary_yearly: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     notification_retention_days: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
     calendar_auto_push_todo: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false"), default=False

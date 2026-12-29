@@ -17,6 +17,7 @@ SMTP 를 되돌릴 수 없어 **선점을 커밋한 뒤** 보낸다(at-most-once
 """
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
@@ -327,12 +328,24 @@ async def flush_quiet_notifications_task() -> None:
 # ── 주간 이메일 ─────────────────────────────────────────────────────────────
 
 
+_HEADING = re.compile(r"\s*#{1,6}(\s|$)")
+_DATE = r"\d{4}-\d{2}(?:-\d{2})?"
+_DATE_PAREN = re.compile(rf"[ \t]*\({_DATE}(?:[ \t]*,[ \t]*{_DATE})*\)")
+
+
 def _first_paragraph(markdown: str) -> str:
-    for block in markdown.split("\n\n"):
-        text = block.strip()
-        if text and not text.startswith("#"):
-            return text
-    return ""
+    """제목이 아닌 첫 문단 — 메일은 일반 텍스트라 `**` 와 날짜 괄호를 지운다.
+
+    요약은 `# 제목` 바로 다음 줄에 문장이 오므로 빈 줄 덩어리가 아니라 줄로 본다.
+    """
+    lines: list[str] = []
+    for line in markdown.splitlines():
+        if not line.strip() or _HEADING.match(line):
+            if lines:
+                break
+            continue
+        lines.append(line.rstrip())
+    return _DATE_PAREN.sub("", "\n".join(lines)).replace("**", "").strip()
 
 
 async def _weekly_email(session, target, settings, local_now):  # type: ignore[no-untyped-def]
