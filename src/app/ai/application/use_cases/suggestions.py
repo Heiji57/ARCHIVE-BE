@@ -49,7 +49,7 @@ from app.user.domain.repositories.repository import IUserRepository
 
 _KIND_ORDER = {"overdue": 0, "free_slot": 1, "habit": 2, "commit_match": 3, "unscheduled_long": 4}
 _SLOT_ACTIONS = ("schedule", "add")  # 캘린더 칸을 쓰는 행동 — 적용 때 칸이 비었는지 본다
-_OVERDUE_FETCH = 500  # 14일 안의 지난 일을 모두 읽고 거른다
+_OVERDUE_FETCH = 500  # 기간 안의 지난 일을 모두 읽고 거른다
 
 
 class SuggestionService:
@@ -117,7 +117,7 @@ class GetSuggestionsUseCase:
         show: Callable[[list[SuggestionCandidate]], SuggestionCandidate | None] | None = None,
         until: datetime | None = None,
     ) -> list[Suggestion]:
-        """놓친 할 일 거르기·칸 붙이기·습관은 앱만. 메신저(`show`)는 예전 규칙 그대로다.
+        """놓친 할 일 거르기·칸 붙이기·습관은 앱만. 지난 지 7일까지만 보는 것은 메신저(`show`)도 같다.
 
         `show` 를 주면(메신저) 후보 중 그것이 고른 하나만 저장·기록한다 — 사용자에게 안 보인
         후보가 '무시' 로 학습되지 않게. 이때는 커밋을 조회하지 않고(commit_match 를 쓰지 않음, 버튼
@@ -247,6 +247,7 @@ class GetSuggestionsUseCase:
         history: list[Suggestion] = []
         missed: list[TodoSnapshot] = []
         overdue: list[SuggestionCandidate] = []
+        since = (day - timedelta(days=MISSED_WINDOW_DAYS)).isoformat()
         if today and for_app:
             history = await self._svc.repo.list_resolved_since(
                 user_id, (day - timedelta(days=HISTORY_DAYS - 1)).isoformat()
@@ -256,7 +257,7 @@ class GetSuggestionsUseCase:
                 str(tz),
                 limit=_OVERDUE_FETCH,
                 today=day.isoformat(),
-                since=(day - timedelta(days=MISSED_WINDOW_DAYS)).isoformat(),
+                since=since,
             )
             missed = missed_todos(late, day, model.deferrals if model else {}, history)
             # 오늘 이미 넘긴 일이 칸·개수를 차지하지 않게.
@@ -266,7 +267,7 @@ class GetSuggestionsUseCase:
             overdue = overdue_suggestions([x for x in missed if x.id not in closed], day, t)
         elif today:
             late = await self._svc.todos.list_overdue(
-                user_id, str(tz), limit=20, today=day.isoformat()
+                user_id, str(tz), limit=20, today=day.isoformat(), since=since
             )
             overdue = overdue_suggestions(late, day, t, limit=MESSENGER_MAX_OVERDUE)
 
@@ -578,7 +579,7 @@ class UndoSuggestionUseCase:
 class ApplySuggestionsBatchUseCase:
     """여러 추천에 같은 행동을 적용한다. 요청 트랜잭션 하나라 하나라도 실패하면 전부 롤백된다.
 
-    할 일을 지우는 행동은 Google 삭제가 커밋 전에 예약되므로, 모두 먼저 검사하고 나서 바꾼다.
+    모두 먼저 검사하고 나서 바꾼다.
     """
 
     def __init__(self, svc: SuggestionService) -> None:
@@ -625,8 +626,7 @@ class UndoSuggestionsBatchUseCase:
                 await self._one.check(user_id, r.id)
         batch = generate_id("batch")
         done: dict[str, Suggestion] = {}
-        # 적용의 반대 순서. 만든 할 일을 지우는 것(습관)은 맨 뒤 — Google 삭제가 커밋 전에 예약되므로
-        # 그 앞의 어느 건이 실패해도 지우기가 나가지 않게.
+        # 적용의 반대 순서. 만든 할 일을 지우는 것(습관)은 맨 뒤.
         created = {r.id for r in rows if (r.applied or {}).get("created")}
         for sid in sorted(reversed(suggestion_ids), key=lambda x: x in created):
             done[sid] = await self._one.run(await self._one.check(user_id, sid), batch)

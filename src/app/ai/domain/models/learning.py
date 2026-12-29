@@ -17,7 +17,7 @@ BehaviorEventType = Literal[
     # (되돌리면 그 기록을 지운다, 적용으로 옮긴 것은 미룸으로 안 센다).
     "todo_moved",  # 날짜를 옮김 {from, to, tag, source?}
     "todo_retimed",  # 시간을 정함·옮김 {hour, minutes?, tag, source?}
-    "todo_done",  # 끝냄 {hour, minutes?, tag, day, source?}
+    "todo_done",  # 끝냄 {hour?, minutes?, tag, day, source?}
 ]
 
 # 보임·숨김은 그날이 지나야 통계('무시')에 영향을 준다 — 캐시를 바로 낡게 하지 않는다

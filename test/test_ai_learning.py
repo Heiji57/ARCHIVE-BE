@@ -173,6 +173,29 @@ def test_hours_minutes_and_deferrals():
     assert m.deferrals == {"c": 2}
 
 
+def test_bulk_checked_untimed_todos_are_not_hour_evidence():
+    """밤에 몰아서 체크한 시각은 '평소 하던 시간' 이 아니다 — 시각을 정해 둔 일은 그대로 센다."""
+    night = [BehaviorEvent("todo_done", _NOW + timedelta(seconds=i), f"b{i}",
+                           {"hour": 22, "minutes": None, "day": "2026-11-16"}) for i in range(6)]
+    assert hour_profile(build_model(night, _NOW, _TODAY), None) is None
+    timed = [replace(e, data={**e.data, "hour": 15, "minutes": 30}) for e in night]
+    assert build_model(timed, _NOW, _TODAY).hours["*"][15] == pytest.approx(6.0, rel=1e-2)
+    apart = [replace(e, created_at=_NOW - timedelta(minutes=5 * i)) for i, e in enumerate(night)]
+    assert build_model(apart, _NOW, _TODAY).hours["*"][22] == pytest.approx(6.0, rel=1e-2)
+
+
+async def test_checking_a_past_untimed_todo_has_no_hour():
+    repo = _FakeBehaviorRepo()
+    svc = LearningService(repo, _NoSettings())  # type: ignore[arg-type]
+    at = event_context(_SEOUL, _NOW)
+    for day in (15, 16):
+        todo = TodoSnapshot(id=f"t{day}", title="x", date_key=f"2026-11-{day}",
+                            status="not-start")
+        await svc.todo_changed("u", todo, replace(todo, status="done"), at)
+    # 어제 일은 언제 했는지 모른다. 오늘 일은 체크한 시각을 쓴다.
+    assert [e.data["hour"] for e in repo.events] == [None, at.local.hour]
+
+
 def test_app_chosen_times_are_not_time_or_length_evidence():
     """앱이 고른 칸(추천·제안 적용)을 받아들인 것은 '평소 하던 시간'·'보통 길이' 증거가 아니다.
 
@@ -460,7 +483,7 @@ def test_deferred_overdue_is_left_out_and_never_offers_drop():
     [got] = overdue_suggestions(missed, _TODAY, _T)
     assert got.todo_id == "t1" and got.reason_code == "overdue"
     assert [a.code for a in got.actions] == ["to_today", "to_tomorrow"]
-    assert got.urgency == pytest.approx(1 + 6 / 14)
+    assert got.urgency == pytest.approx(1 + 6 / 7)
 
 
 def test_context_of():

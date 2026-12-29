@@ -143,13 +143,21 @@ async def _todo_row(f, todo_id):
 # ── 놓친 할 일 ──────────────────────────────────────────────────────────────
 
 
-async def test_missed_only_within_14_days(factory):
-    await _todo(factory, "todo_in", "14일 전", 14)
-    await _todo(factory, "todo_out", "15일 전", 15)
+async def test_missed_only_within_7_days(factory):
+    await _todo(factory, "todo_in", "7일 전", 7)
+    await _todo(factory, "todo_out", "8일 전", 8)
     await _todo(factory, "todo_due", "마감만 최근", 40, due_back=1)
     got = _kind(await _get(factory), "overdue")
     assert {g.todo_id for g in got} == {"todo_in", "todo_due"}
     assert {a.code for g in got for a in g.actions} == {"to_today", "to_tomorrow"}
+
+
+async def test_messenger_also_skips_todos_over_7_days_late(factory):
+    await _todo(factory, "todo_in", "7일 전", 7)
+    await _todo(factory, "todo_out", "8일 전", 8)
+    seen = []
+    await _get(factory, show=lambda cs: seen.extend(cs))
+    assert [c.todo_id for c in seen if c.kind == "overdue"] == ["todo_in"]
 
 
 async def test_old_overdue_does_not_crowd_out_recent_and_cap_is_50(factory):
@@ -310,6 +318,22 @@ async def test_habit_time_uses_nearest_free_slot_within_two_hours(factory):
     assert datetime.fromisoformat(h.payload["slot"]["start"]) == _kst(19, 45)
     # 앞뒤 2시간이 모두 지났거나 막혔으면 내지 않는다
     assert _kind(await _get(factory, now=_kst(21, 30).astimezone(UTC)), "habit") == []
+
+
+async def test_habit_time_ignores_bulk_and_late_checks(factory):
+    """시각 없는 일을 밤에 몰아서, 또는 다음 날 체크한 시각은 습관 시각이 아니다."""
+    for back in (7, 14, 21):  # 두 일을 밤 10시에 함께 체크
+        for i, title in enumerate(["독서", "정리"]):
+            await _todo(factory, f"todo_{title}_{back}", title, back, status="done",
+                        done_at=_kst(22, back=back) + timedelta(seconds=i))
+        await _todo(factory, f"todo_late_{back}", "일기", back, status="done",
+                    done_at=_kst(20, back=back - 1))  # 하루 늦게 체크
+    assert _kind(await _get(factory), "habit") == []
+    # 제때 하나씩 끝낸 기록이 있으면 그 시각만 쓴다
+    await _todo(factory, "todo_ok", "독서", 28, status="done", done_at=_kst(16, back=28))
+    (h,) = _kind(await _get(factory), "habit")
+    assert h.payload["title"] == "독서"
+    assert datetime.fromisoformat(h.payload["slot"]["start"]) == _kst(16)
 
 
 async def test_habit_excluded_cases_and_max_two(factory):
@@ -630,7 +654,7 @@ def test_batch_request_limits():
 
 async def test_messenger_candidates_are_unchanged(factory):
     await _evidence(factory)
-    await _todo(factory, "todo_old", "오래된 일", 40)
+    await _todo(factory, "todo_old", "지난 일", 5)
     await _todo(factory, "todo_free", "오늘 일", 0)
     await _habit(factory, "a", (7, 14, 21))
     await _row(factory, "todo_old", 1, "dismissed", reason="not_needed")

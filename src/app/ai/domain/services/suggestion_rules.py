@@ -23,6 +23,7 @@ from statistics import median
 from app.ai.domain.models.learning import BehaviorModel
 from app.ai.domain.models.snapshots import TodoSnapshot
 from app.ai.domain.models.suggestion import Suggestion, SuggestionAction, SuggestionCandidate
+from app.ai.domain.services.behavior_model import bulk_checked
 from app.ai.domain.services.suggestion_ranker import (
     estimate_minutes,
     hour_profile,
@@ -31,7 +32,7 @@ from app.ai.domain.services.suggestion_ranker import (
 )
 
 # 놓친 할 일
-MISSED_WINDOW_DAYS = 14  # 지난 지 이만큼까지
+MISSED_WINDOW_DAYS = 7  # 지난 지 이만큼까지(메신저도 같다)
 HISTORY_DAYS = 30  # 옮김·넘김 기록을 보는 기간
 DEFER_LIMIT = 2  # 직접 이만큼 뒤로 미뤘으면 뺀다
 SUGGESTED_MOVE_LIMIT = 2  # 추천으로 이만큼 옮겨도 안 했으면 뺀다
@@ -339,6 +340,22 @@ def habit_suggestions(
     """
     tz: tzinfo = now.tzinfo  # type: ignore[assignment]
     today = now.date()
+    checked = [
+        (x.id, x.completed_at)
+        for x in past
+        if x.status == "done" and x.start_time is None and x.completed_at
+    ]
+    bulk = bulk_checked(checked)
+
+    def clock(todo: TodoSnapshot) -> datetime | None:
+        """한 시각 — 정해 둔 시작, 없으면 그날 바로 체크한 시각. 몰아서·나중에 체크했으면 모른다."""
+        if todo.start_time is not None:
+            return todo.start_time.astimezone(tz)
+        if todo.completed_at is None or todo.id in bulk:
+            return None
+        at = todo.completed_at.astimezone(tz)
+        return at if at.date().isoformat() == todo.date_key else None
+
     groups: dict[str, list[TodoSnapshot]] = {}
     for todo in past:
         age = (today - date.fromisoformat(todo.date_key)).days
@@ -373,7 +390,7 @@ def habit_suggestions(
     for _, key, why, items in sorted(found, key=lambda x: x[:2]):
         if len(out) >= MAX_HABIT - len(closed):
             break
-        clocks = [at.astimezone(tz) for x in items if (at := x.start_time or x.completed_at)]
+        clocks = [at for x in items if (at := clock(x))]
         if not clocks:
             continue
         step = _SLOT_GRANULARITY.seconds // 60
