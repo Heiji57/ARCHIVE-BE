@@ -49,6 +49,7 @@ from app.settings.infrastructure.persistence.repositories.user_settings_repo imp
     UserSettingsRepository,
 )
 from app.todo.application.use_cases.batch_update_todos import BatchUpdateTodosUseCase
+from app.todo.application.use_cases.create_todo import CreateTodoUseCase
 from app.todo.application.use_cases.delete_todo import DeleteTodoUseCase
 from app.todo.application.use_cases.trash import TodoTrashUseCase
 from app.todo.application.use_cases.update_todo import UpdateTodoUseCase
@@ -171,7 +172,9 @@ def _svc(session) -> SuggestionService:
             todo_repo,
             batch,
             _Queue(),
-            None,
+            CreateTodoUseCase(
+                todo_repo, UserSettingsRepository(session), CalendarRepository(session)
+            ),
             DeleteTodoUseCase(todo_repo),
             TodoEmbeddingRepository(session),
             TodoTrashUseCase(

@@ -1,7 +1,7 @@
 """AI 행동 학습 — 기록 → 통계 → 추천 순서·빈 칸·길이·내려놓기.
 
 순수 함수(통계 계산, 톰슨 샘플링 순위, 빈 칸 고르기)와 실제 DB 위 흐름(추천 보임·적용·넘김 기록,
-할 일 수정 알림, 내려놓기 → 되돌리면 되살림, 학습 끄기·지우기, 효과 지표)을 본다.
+할 일 수정 알림, 옛 내려놓기 행 → 되돌리면 되살림, 학습 끄기·지우기, 효과 지표)을 본다.
 """
 
 import asyncio
@@ -35,7 +35,7 @@ from app.ai.domain.models.learning import (
     BehaviorModel,
 )
 from app.ai.domain.models.snapshots import TodoSnapshot
-from app.ai.domain.models.suggestion import SuggestionAction, SuggestionCandidate
+from app.ai.domain.models.suggestion import Suggestion, SuggestionAction, SuggestionCandidate
 from app.ai.domain.services.behavior_model import build_model, learning_metrics
 from app.ai.domain.services.suggestion_ranker import (
     accept_params,
@@ -49,11 +49,13 @@ from app.ai.domain.services.suggestion_ranker import (
 from app.ai.domain.services.suggestion_rules import (
     find_free_slots,
     free_slot_suggestions,
+    missed_todos,
     overdue_suggestions,
     texts,
 )
 from app.ai.infrastructure.persistence.repositories.ai_settings_repo import AiSettingsRepository
 from app.ai.infrastructure.persistence.repositories.learning_repo import BehaviorRepository
+from app.ai.infrastructure.persistence.repositories.suggestion_repo import SuggestionRepository
 from app.todo.infrastructure.persistence.repositories.todo_repo import TodoRepository
 
 _SEOUL = ZoneInfo("Asia/Seoul")
@@ -451,15 +453,14 @@ def test_hour_profile_one_tag_event_keeps_global_evidence():
 # ── 미룸(D) ───────────────────────────────────────────────────────────────────
 
 
-def test_deferred_overdue_offers_drop_first_except_recurring():
-    late = TodoSnapshot(id="t1", title="x", date_key="2026-11-10", status="not-start")
-    series = TodoSnapshot(id="b::2026-11-10", title="y", date_key="2026-11-10",
-                          status="not-start", recurring=True)
-    got = overdue_suggestions([late, series], _TODAY, _T, {"t1": 3, "b::2026-11-10": 3})
-    assert [a.code for a in got[0].actions] == ["drop", "to_today", "to_tomorrow"]
-    assert (got[0].reason, got[0].reason_code) == ("3번 미룬 일이에요", "overdue_deferred")
-    assert [a.code for a in got[1].actions] == ["to_today", "to_tomorrow"]
-    assert got[0].urgency == pytest.approx(1 + 6 / 14)
+def test_deferred_overdue_is_left_out_and_never_offers_drop():
+    once = TodoSnapshot(id="t1", title="x", date_key="2026-11-10", status="not-start")
+    twice = TodoSnapshot(id="t2", title="y", date_key="2026-11-10", status="not-start")
+    missed = missed_todos([once, twice], _TODAY, {"t1": 1, "t2": 2}, [])
+    [got] = overdue_suggestions(missed, _TODAY, _T)
+    assert got.todo_id == "t1" and got.reason_code == "overdue"
+    assert [a.code for a in got.actions] == ["to_today", "to_tomorrow"]
+    assert got.urgency == pytest.approx(1 + 6 / 14)
 
 
 def test_context_of():
@@ -587,24 +588,31 @@ async def test_records_reactions_and_todo_changes(factory):
         )
 
 
+async def _legacy_drop_row(s) -> Suggestion:
+    """예전 규칙이 저장한 '내려놓기' 행 — 지금은 만들지 않지만 적용·되돌리기는 돼야 한다."""
+    return await SuggestionRepository(s).insert_if_absent(
+        Suggestion(
+            id="sugg_lr_drop",
+            user_id=_USER,
+            date_key=_TODAY.isoformat(),
+            kind="overdue",
+            todo_id="todo_lr_late",
+            created_at=_NOW,
+            payload={
+                "title": "미룬 보고서",
+                "reason_code": "overdue_deferred",
+                "actions": [
+                    {"label": "내려놓기", "patch": {}, "code": "drop"},
+                    {"label": "오늘로", "patch": {"date_key": "2026-11-16"}, "code": "to_today"},
+                ],
+            },
+        )
+    )
+
+
 async def test_drop_goes_to_trash_and_undo_restores(factory):
     async with factory.begin() as s:
-        repo = BehaviorRepository(s)
-        for i in range(2):  # 두 번 미룬 기록 → 내려놓기
-            await repo.add_event(
-                _USER,
-                BehaviorEvent(
-                    type="todo_moved",
-                    created_at=_NOW - timedelta(days=3 - i),
-                    todo_id="todo_lr_late",
-                    data={"from": f"2026-11-{11 + i}", "to": f"2026-11-{12 + i}"},
-                ),
-            )
-    async with factory.begin() as s:
-        got = await GetSuggestionsUseCase(_svc(s)).execute(_USER, _TODAY, now=_NOW)
-        overdue = next(g for g in got if g.kind == "overdue")
-        assert overdue.payload["reason_code"] == "overdue_deferred"
-        assert overdue.payload["actions"][0]["code"] == "drop"
+        overdue = await _legacy_drop_row(s)
         # 오래된 화면: 0번이 '오늘로' 였다고 믿고 code 를 같이 보내면 거부된다
         with pytest.raises(AiSuggestionActionInvalidException):
             await ApplySuggestionUseCase(_svc(s)).execute(
@@ -622,20 +630,8 @@ async def test_drop_goes_to_trash_and_undo_restores(factory):
 async def test_undo_drop_after_manual_restore(factory):
     """내려놓은 할 일을 휴지통에서 직접 되살렸어도 추천은 되돌릴 수 있다."""
     async with factory.begin() as s:
-        repo = BehaviorRepository(s)
-        for i in range(2):
-            await repo.add_event(
-                _USER,
-                BehaviorEvent(
-                    type="todo_moved", created_at=_NOW - timedelta(days=3 - i),
-                    todo_id="todo_lr_late",
-                    data={"from": f"2026-11-{11 + i}", "to": f"2026-11-{12 + i}"},
-                ),
-            )
-    async with factory.begin() as s:
         svc = _svc(s)
-        got = await GetSuggestionsUseCase(svc).execute(_USER, _TODAY, now=_NOW)
-        overdue = next(g for g in got if g.kind == "overdue")
+        overdue = await _legacy_drop_row(s)
         await ApplySuggestionUseCase(svc).execute(_USER, overdue.id, now=_NOW, action_code="drop")
         assert await svc.todos.restore(_USER, "todo_lr_late")  # 사용자가 휴지통에서 직접
         undone = await UndoSuggestionUseCase(svc).execute(_USER, overdue.id)
@@ -647,16 +643,10 @@ async def test_rule_dropout_is_not_hidden_but_rank_hide_is(factory):
     async with factory.begin() as s:
         got = await GetSuggestionsUseCase(_svc(s)).execute(_USER, _TODAY, now=_NOW)
         assert {g.kind for g in got} >= {"overdue", "free_slot"}
-        # 빈 칸 추천이 더는 후보가 아니게(시간을 직접 정함) — 학습 알림 없이 직접 고친다
-        await s.execute(
-            text(
-                "UPDATE todos SET start_time = '2026-11-16 08:00+00',"
-                " end_time = '2026-11-16 09:00+00', timezone = 'Asia/Seoul'"
-                " WHERE id = 'todo_lr_free'"
-            )
-        )
-        # 지난 마감 종류를 거의 늘 숨기는 통계(반응 충분) — 캐시를 지금 서명으로 저장
-        low = BehaviorModel(accept={"overdue": Arm(0, 5000)}, reactions=100)
+        # 지난 마감이 더는 후보가 아니게(14일 밖) — 학습 알림 없이 직접 고친다
+        await s.execute(text("UPDATE todos SET date_key = '2026-10-01' WHERE id = 'todo_lr_late'"))
+        # 빈 칸 종류를 거의 늘 숨기는 통계(반응 충분) — 캐시를 지금 서명으로 저장
+        low = BehaviorModel(accept={"free_slot": Arm(0, 5000)}, reactions=100)
         await _cache_model(BehaviorRepository(s), low)
     for _ in range(2):  # 두 번 불러도 한 번만 남긴다
         async with factory.begin() as s:
@@ -664,25 +654,30 @@ async def test_rule_dropout_is_not_hidden_but_rank_hide_is(factory):
             assert got == []
     async with factory.begin() as s:
         events = await _events(s)
-        assert events.count(("sugg_hidden", "todo_lr_late")) == 1
-        assert ("sugg_hidden", "todo_lr_free") not in events
+        assert events.count(("sugg_hidden", "todo_lr_free")) == 1
+        assert ("sugg_hidden", "todo_lr_late") not in events
         # 다시 잘 받아들이는 통계 → 다시 보이고 sugg_shown 이 또 남는다
-        high = BehaviorModel(accept={"overdue": Arm(5000, 0)}, reactions=100)
+        high = BehaviorModel(accept={"free_slot": Arm(5000, 0)}, reactions=100)
         await _cache_model(BehaviorRepository(s), high)
     async with factory.begin() as s:
         got = await GetSuggestionsUseCase(_svc(s)).execute(_USER, _TODAY, now=_NOW)
-        [overdue] = got
-        assert overdue.kind == "overdue" and "hidden" not in overdue.payload
+        [free] = got
+        assert free.kind == "free_slot" and "hidden" not in free.payload
     async with factory.begin() as s:  # text() 조회는 autoflush 하지 않아 커밋 뒤에 본다
         events = await _events(s)
-    assert events.count(("sugg_shown", "todo_lr_late")) == 2
+    assert events.count(("sugg_shown", "todo_lr_free")) == 2
+
+
+async def test_overdue_is_never_hidden_by_rank(factory):
+    async with factory.begin() as s:
+        low = BehaviorModel(accept={"overdue": Arm(0, 5000)}, reactions=100)
+        await _cache_model(BehaviorRepository(s), low)
+    async with factory.begin() as s:
+        got = await GetSuggestionsUseCase(_svc(s)).execute(_USER, _TODAY, now=_NOW)
+    assert "overdue" in {g.kind for g in got}
 
 
 async def test_payload_update_does_not_overwrite_concurrent_apply(factory):
-    from app.ai.infrastructure.persistence.repositories.suggestion_repo import (
-        SuggestionRepository,
-    )
-
     async with factory.begin() as s:
         got = await GetSuggestionsUseCase(_svc(s)).execute(_USER, _TODAY, now=_NOW)
         overdue = next(g for g in got if g.kind == "overdue")
@@ -723,20 +718,8 @@ async def test_new_event_after_recompute_is_not_lost(factory):
 async def test_dismiss_closes_dropped_suggestion(factory):
     """내려놓은 할 일이 영구 삭제돼 되돌릴 수 없으면 넘기기로 닫는다(넘김으로 기록하지 않음)."""
     async with factory.begin() as s:
-        repo = BehaviorRepository(s)
-        for i in range(2):
-            await repo.add_event(
-                _USER,
-                BehaviorEvent(
-                    type="todo_moved", created_at=_NOW - timedelta(days=3 - i),
-                    todo_id="todo_lr_late",
-                    data={"from": f"2026-11-{11 + i}", "to": f"2026-11-{12 + i}"},
-                ),
-            )
-    async with factory.begin() as s:
         svc = _svc(s)
-        got = await GetSuggestionsUseCase(svc).execute(_USER, _TODAY, now=_NOW)
-        overdue = next(g for g in got if g.kind == "overdue")
+        overdue = await _legacy_drop_row(s)
         await ApplySuggestionUseCase(svc).execute(_USER, overdue.id, now=_NOW, action_code="drop")
         await s.execute(text("DELETE FROM todos WHERE id = 'todo_lr_late'"))  # 영구 삭제
         with pytest.raises(AiSuggestionNotFoundException):

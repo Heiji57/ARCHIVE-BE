@@ -56,6 +56,9 @@ def to_snapshot(t: Todo) -> TodoSnapshot:
         recurring=t.series_id is not None or is_virtual_id(t.id) or t.is_series_base,
         origin=t.external_origin or "user",
         google_linked=t.is_calendar_linked,
+        description=t.description,
+        calendar_id=t.calendar_id,
+        completed_at=t.completed_at,
     )
 
 
@@ -110,10 +113,22 @@ class TodoAdapter:
         return [to_snapshot(t) for t in todos]
 
     async def list_overdue(
-        self, user_id: str, tz: str, limit: int, today: str | None = None
+        self,
+        user_id: str,
+        tz: str,
+        limit: int,
+        today: str | None = None,
+        since: str | None = None,
     ) -> list[TodoSnapshot]:
         todos = await GetTodosFilteredUseCase(self._repo).execute(
-            GetTodosFilteredQuery(user_id=user_id, tz=tz, overdue=True, size=limit, today=today)
+            GetTodosFilteredQuery(
+                user_id=user_id,
+                tz=tz,
+                overdue=True,
+                size=limit,
+                today=today,
+                overdue_since=since,
+            )
         )
         return [to_snapshot(t) for t in todos]
 
@@ -179,6 +194,7 @@ class TodoAdapter:
         end_time: datetime | None,
         timezone: str | None,
         origin: str | None = None,
+        tags: list[str] | None = None,
     ) -> str:
         """POST /todos 와 같은 후속 작업(Google push 예약, 임베딩)까지."""
         todo = await self._create.execute(
@@ -189,6 +205,7 @@ class TodoAdapter:
                 start_time=start_time,
                 end_time=end_time,
                 timezone=timezone if start_time or end_time else None,
+                tags=list(tags or []),
             )
         )
         if origin:

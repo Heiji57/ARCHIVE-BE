@@ -163,6 +163,7 @@ class TodoRepository(ITodoRepository):
         user_id: str,
         *,
         overdue_before: str | None = None,
+        overdue_since: str | None = None,
         due_from: str | None = None,
         due_to: str | None = None,
         push_status: str | None = None,
@@ -183,6 +184,8 @@ class TodoRepository(ITodoRepository):
                 TodoModel.status != TaskStatus.DONE.value,
                 effective_due < overdue_before,
             )
+        if overdue_since is not None:
+            stmt = stmt.where(effective_due >= overdue_since)
         if due_from is not None:
             stmt = stmt.where(TodoModel.due_date_key >= due_from)
         if due_to is not None:

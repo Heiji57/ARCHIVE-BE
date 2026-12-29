@@ -184,6 +184,7 @@ async def test_filtered_overdue_uses_today_in_user_tz(monkeypatch):
     assert repo.filtered_calls == [{
         "user_id": "usr_1",
         "overdue_before": "2026-11-16",
+        "overdue_since": None,
         "due_from": None,
         "due_to": None,
         "push_status": None,

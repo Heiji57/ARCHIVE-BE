@@ -14,18 +14,19 @@ from app.ai.domain.services.retro_interview import interview_of, reply_of
 class SuggestionActionResponse(BaseModel):
     label: str
     patch: dict[str, Any]  # PATCH /todos/{id} 본문 모양 — FE 는 보여 주기만 하고 적용은 서버가 한다
-    # to_today | to_tomorrow | drop(휴지통으로, patch 비어 있음) | schedule | mark_done
+    # to_today | to_tomorrow | schedule | mark_done | add(만들 할 일) | drop(옛 행, patch 비어 있음)
     code: str
 
 
 class SuggestionResponse(BaseModel):
     id: str
     kind: str
-    todo_id: str = Field(serialization_alias="todoId")
+    # habit 은 적용 전 null(아직 없는 할 일), 적용하면 만든 할 일 id
+    todo_id: str | None = Field(serialization_alias="todoId")
     title: str
     reason: str
-    # overdue | overdue_deferred | free_slot | free_slot_usual_time | free_slot_usual_length |
-    # commit_match
+    # overdue | overdue_usual_time | habit | overdue_deferred(옛 행) | free_slot |
+    # free_slot_usual_time | free_slot_usual_length | commit_match
     reason_code: str = Field(serialization_alias="reasonCode")
     learned: bool  # 행동 학습 값이 순서·시각·길이·문구에 쓰였는지
     slot: dict[str, str] | None = None  # {start, end} ISO — 캘린더 흐린 칸
@@ -39,7 +40,7 @@ class SuggestionResponse(BaseModel):
         return cls(
             id=s.id,
             kind=s.kind,
-            todo_id=s.todo_id,
+            todo_id=(s.applied or {}).get("todo_id") if s.kind == "habit" else s.todo_id,
             title=s.payload.get("title", ""),
             reason=s.payload.get("reason", ""),
             reason_code=s.payload.get("reason_code") or s.kind,
@@ -59,6 +60,17 @@ class ApplySuggestionResponse(BaseModel):
     undo_token: str = Field(serialization_alias="undoToken")  # POST /ai/suggestions/{id}/undo 의 id
 
     model_config = {"populate_by_name": True}
+
+
+class ApplySuggestionsBatchResponse(BaseModel):
+    suggestions: list[SuggestionResponse]  # 요청 순서
+    todo_ids: list[str] = Field(serialization_alias="todoIds")  # 바뀌거나 만든 할 일, 요청 순서
+
+    model_config = {"populate_by_name": True}
+
+
+class UndoSuggestionsBatchResponse(BaseModel):
+    suggestions: list[SuggestionResponse]  # 요청 순서
 
 
 class UsageWindowResponse(BaseModel):

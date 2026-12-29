@@ -25,10 +25,12 @@ from app.ai.application.use_cases.conversations import (
 from app.ai.application.use_cases.learning import ResetLearningUseCase
 from app.ai.application.use_cases.proposals import ProposalsUseCase
 from app.ai.application.use_cases.suggestions import (
+    ApplySuggestionsBatchUseCase,
     ApplySuggestionUseCase,
     DismissSuggestionUseCase,
     GetSuggestionsUseCase,
     SuggestionService,
+    UndoSuggestionsBatchUseCase,
     UndoSuggestionUseCase,
 )
 from app.ai.application.use_cases.usage import AiUsageService, GetAiUsageUseCase
@@ -157,6 +159,8 @@ class AiProvider(Provider):
     apply_suggestion = provide(ApplySuggestionUseCase)
     undo_suggestion = provide(UndoSuggestionUseCase)
     dismiss_suggestion = provide(DismissSuggestionUseCase)
+    apply_suggestions_batch = provide(ApplySuggestionsBatchUseCase)
+    undo_suggestions_batch = provide(UndoSuggestionsBatchUseCase)
 
     @provide
     def usage_service(

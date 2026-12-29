@@ -12,6 +12,9 @@
 | 넘김 | neg +0.5 (이유: 필요 없음 1, 지금 아님·시간이 안 맞음 0.25) |
 | 보였는데 그날 아무 반응 없음 | neg +0.1 — 추천마다 한 번, 마지막이 숨김이면 빼고 |
 
+묶음 적용·되돌리기(`data.batch`)는 한 번 누른 것이라 묶음 전체를 **반응 1건**으로 센다 — 무게는
+건수로 나눈다.
+
 되돌림을 이유 없는 넘김만큼만 세는 것은 잘못 누르고 바로 되돌린 것일 수도 있어서다.
 
 `cutoff`(지금 시간대의 시작)를 주면 추천 반응은 그 전 것만 받아들임·버튼 순서·반응 수에 쓰고
@@ -25,6 +28,7 @@
 직접 날짜를 뒤로 옮긴 횟수 — 적용으로 옮긴 것은 빼고, 되돌린 적용의 기록은 되돌릴 때 지워진다.
 """
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime
 
@@ -87,6 +91,11 @@ def _net_reactions(events: list[BehaviorEvent]) -> dict[str, _Reaction]:
     return out
 
 
+def _batch_key(e: BehaviorEvent) -> tuple[str, str] | None:
+    batch = e.data.get("batch")
+    return (e.type, str(batch)) if batch else None
+
+
 def build_model(
     events: list[BehaviorEvent], now: datetime, today: date, cutoff: datetime | None = None
 ) -> BehaviorModel:
@@ -124,10 +133,12 @@ def build_model(
             samples.append(minutes)
             del samples[:-_MAX_MINUTES_SAMPLES]
 
+    sizes = Counter(key for r in net.values() if (key := _batch_key(r.last)))
+    m.reactions = len(sizes) + sum(_batch_key(r.last) is None for r in net.values())
     for r in net.values():
         e, d = r.last, r.last.data
-        w = weight(e.created_at, ref)
-        m.reactions += 1
+        key = _batch_key(e)
+        w = weight(e.created_at, ref) / (sizes[key] if key else 1)
         if e.type == "sugg_applied":
             bonus = w if _done_after(e, done_at) else 0.0
             for arm in arms(e):

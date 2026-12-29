@@ -84,6 +84,7 @@ class ITodoRepository(ABC):
         user_id: str,
         *,
         overdue_before: str | None = None,
+        overdue_since: str | None = None,
         due_from: str | None = None,
         due_to: str | None = None,
         push_status: str | None = None,
