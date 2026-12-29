@@ -620,7 +620,7 @@ class GoogleCalendarApiClient:
             headers={"Authorization": f"Bearer {access_token}"},
             params={
                 "privateExtendedProperty": f"{ARCHIVE_TODO_ID_KEY}={archive_todo_id}",
-                "maxResults": 5,
+                "maxResults": 250,
                 "showDeleted": "false",
                 "singleEvents": "false",
             },
@@ -631,10 +631,13 @@ class GoogleCalendarApiClient:
             raise CalendarApiUnavailableException(
                 f"Calendar lookup failed {response.status_code}: {response.text[:200]}"
             )
-        for item in _json(response).get("items", []):
-            if item.get("status") == "cancelled" or not item.get("id"):
-                continue
-            if deleting & {item["id"], item.get("recurringEventId")}:
-                continue
-            return item["id"]
-        return None
+        found = [
+            item
+            for item in _json(response).get("items", [])
+            if item.get("status") != "cancelled"
+            and item.get("id")
+            and not deleting & {item["id"], item.get("recurringEventId")}
+        ]
+        # Google 에서 고친 회차도 원본의 표시를 물려받아 함께 온다 — 원본이 있으면 원본.
+        found.sort(key=lambda item: "recurringEventId" in item)
+        return found[0]["id"] if found else None

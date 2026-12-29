@@ -51,7 +51,7 @@ class TodoTrashUseCase:
         # push_intent = 지울 때 연동 중이었다. 연동을 풀던 할 일이면 예정된 삭제를 그대로 둔다.
         if trashed.push_intent and await self._cancel_delete(user_id, trashed):
             await self._repo.restore(todo_id, user_id, keep_link=True)
-            return RestoredTodo(trashed, push=trashed.external_origin is None)
+            return RestoredTodo(trashed, push=not trashed.is_google_import)
         await self._repo.restore(todo_id, user_id)
         push = await auto_push_enabled(
             self._settings_repo, self._calendar_repo, user_id, trashed.calendar_id

@@ -237,7 +237,11 @@ def test_retry_delay_grows_to_an_hour():
 
 @pytest.mark.parametrize(
     ("origin", "status", "push"),
-    [(None, "pending", True), ("google_invite", "synced", False)],
+    [
+        (None, "pending", True),
+        ("ai_tainted", "pending", True),  # AI 가 만든 할 일은 앱이 원본이다
+        ("google_invite", "synced", False),
+    ],
 )
 async def test_restore_before_the_delete_keeps_the_event(factory, origin, status, push):
     """삭제가 돌기 전에 되살리면 일정이 살아 있어야 한다. 가져온 일정은 다시 보내지 않는다."""
@@ -356,6 +360,7 @@ async def test_event_lookup_skips_events_waiting_to_be_deleted():
     items = [
         {"id": "gcal_old_20261201T000000Z", "recurringEventId": "gcal_old"},
         {"id": "gcal_old"},
+        {"id": "gcal_new_20261201T000000Z", "recurringEventId": "gcal_new"},  # 고친 회차보다 원본
         {"id": "gcal_new"},
     ]
     api = GoogleCalendarApiClient(SimpleNamespace())  # type: ignore[arg-type]
@@ -367,7 +372,7 @@ async def test_event_lookup_skips_events_waiting_to_be_deleted():
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as api._client:
         assert await api.find_event_id_by_archive_todo_id("t", "x", {"gcal_old"}) == "gcal_new"
-        items.pop()
+        del items[2:]
         assert await api.find_event_id_by_archive_todo_id("t", "x", {"gcal_old"}) is None
 
 
@@ -610,6 +615,7 @@ class _LiveGoogle:
 
     def __init__(self, *, during=None, lost=False) -> None:
         self.events: set[str] = set()
+        self.titles: dict[str, str] = {}
         self.during, self.lost, self.down, self.created = during, lost, False, 0
 
     async def find_event_id_by_archive_todo_id(self, token, todo_id, deleting=frozenset()):
@@ -619,11 +625,18 @@ class _LiveGoogle:
         self.created += 1
         gid = f"g{self.created}"
         self.events.add(gid)
+        self.titles[gid] = ev.title
         during, self.during = self.during, None
         if during is not None:
             await during()
         if self.lost:
             raise CalendarApiUnavailableException("timeout")
+        return gid
+
+    async def update_event(self, token, gid, ev):
+        if gid not in self.events:
+            return None
+        self.titles[gid] = ev.title
         return gid
 
     async def delete_event(self, token, gid):
@@ -738,6 +751,7 @@ async def test_edit_during_the_first_push_keeps_the_adopted_event(factory, late)
 
     async def edit() -> None:
         async with factory.begin() as s:
+            await s.execute(text("UPDATE todos SET title = '새 제목' WHERE id = 'todo_ob'"))
             await TodoRepository(s).mark_for_push("todo_ob", _U)
         if not late:
             await _push(factory, api, "att2")
@@ -754,6 +768,7 @@ async def test_edit_during_the_first_push_keeps_the_adopted_event(factory, late)
         )
     else:
         await _push(factory, api)
+        assert api.titles == {"g1": "새 제목"}  # 이어 붙인 일정도 고친 내용으로
     await drain(factory, api, _now() + timedelta(minutes=3))
     assert await _link(factory) == ("synced", "g1") and api.events == {"g1"}
 
@@ -770,6 +785,38 @@ async def test_edit_during_the_first_push_removes_the_duplicate(factory):
     await _push(factory, api, "att2")
     await drain(factory, api, _now() + timedelta(minutes=3))
     assert await _link(factory) == ("synced", "g2") and api.events == {"g2"}
+
+
+async def test_account_reconnected_while_earlier_rows_run_is_not_revoked(factory):
+    async with factory.begin() as s:
+        repo = TokenRevocationRepository(s)
+        await repo.add(_U, "github", "gh_first", "t1")
+        await repo.add(_U, "google", "g_back", "t2")
+        await s.execute(
+            text(
+                "UPDATE token_revocation_outbox SET next_attempt_at = now() - interval '1 hour'"
+                " WHERE provider_user_id = 'gh_first'"
+            )
+        )
+    asked: list[str] = []
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.host)
+        async with factory.begin() as s:  # 첫 줄을 철회하는 사이 같은 Google 계정으로 다시 가입
+            await s.execute(
+                text(
+                    "INSERT INTO oauth_connections (id, user_id, provider, provider_user_id,"
+                    " access_token, created_at)"
+                    " VALUES ('oc_ob2', :u, 'google', 'g_back', 'n', now())"
+                ),
+                {"u": _U2},
+            )
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
+        await account_cleanup.drain_revocations(factory, client, _now())
+    assert asked == ["api.github.com"]
+    assert await _rows(factory, "token_revocation_outbox") == []
 
 
 # ── 사라진 자동 요약 ─────────────────────────────────────────────────────────

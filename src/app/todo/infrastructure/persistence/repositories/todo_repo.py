@@ -8,7 +8,12 @@ from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.shared.infrastructure.database.soft_delete import INCLUDE_DELETED
-from app.todo.domain.models.todo import RecurrenceRule, Todo, TodoMeta
+from app.todo.domain.models.todo import (
+    GOOGLE_IMPORT_ORIGINS,
+    RecurrenceRule,
+    Todo,
+    TodoMeta,
+)
 from app.todo.domain.models.value_objects import TaskStatus
 from app.todo.domain.repositories.repository import (
     ITodoRepository,
@@ -313,7 +318,7 @@ class TodoRepository(ITodoRepository):
             linked = TodoModel.push_intent.is_not(None)  # soft_delete 가 남긴 표시
             # 시리즈의 취소한 회차는 보내지 않는다(relink_series_exceptions 와 같은 규칙).
             cancelled_slot = and_(TodoModel.series_id.is_not(None), TodoModel.status == "cancelled")
-            imported = TodoModel.external_origin.is_not(None)
+            imported = TodoModel.external_origin.in_(GOOGLE_IMPORT_ORIGINS)
             skip = or_(~linked, cancelled_slot)
             link: dict[str, Any] = {
                 "calendar_push_status": case(

@@ -72,7 +72,8 @@ class CalendarPushService:
         existing = await self._api.find_event_id_by_archive_todo_id(
             access_token, todo.id, deleting
         )
-        if existing is not None:
+        # 찾은 일정은 앞선 시도가 만든 것이라 그 뒤에 고친 내용이 없을 수 있다 — 지금 내용으로.
+        if existing is not None and await self._api.update_event(access_token, existing, ev):
             return PushOutcome("push_success", result_gid=existing, newly_created=False)
 
         created_id = await self._api.create_event(access_token, ev)
@@ -99,7 +100,7 @@ class CalendarPushService:
         existing = await self._api.find_event_id_by_archive_todo_id(
             access_token, todo.id, deleting
         )
-        if existing is not None:
+        if existing is not None and await self._api.update_event(access_token, existing, ev):
             return PushOutcome("push_success", result_gid=existing, newly_created=False)
         created_id = await self._api.create_event(access_token, ev)
         return PushOutcome("push_success", result_gid=created_id, newly_created=True)

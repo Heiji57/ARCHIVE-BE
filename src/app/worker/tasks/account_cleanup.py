@@ -122,10 +122,11 @@ async def drain_revocations(
         return ok
 
     async with factory.begin() as session:
-        repo = TokenRevocationRepository(session)
-        await repo.drop_reconnected()
-        due = await repo.find_due(now, BATCH)
+        due = await TokenRevocationRepository(session).find_due(now, BATCH)
     for row in due:
+        # 한 줄마다 다시 본다 — 앞 줄을 철회하는 사이 다시 가입해 연결했을 수 있다.
+        async with factory.begin() as session:
+            await TokenRevocationRepository(session).drop_reconnected()
         await run_one(factory, TokenRevocationRepository, row.id, now, send)
 
 
