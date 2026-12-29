@@ -38,6 +38,7 @@ from app.google_calendar.infrastructure.persistence.repositories.calendar_connec
 from app.google_calendar.infrastructure.persistence.repositories.calendar_event_repo import (
     CalendarEventRepository,
 )
+from app.retrospective.domain.models.value_objects import SummaryType
 from app.shared.domain.context.user_context import UserContext
 from app.todo.application.use_cases.delete_todo import DeleteTodoUseCase
 from app.todo.application.use_cases.trash import TodoTrashUseCase
@@ -845,20 +846,18 @@ async def test_stale_pending_summaries_are_resent_in_order(factory, monkeypatch)
             )
         await s.execute(text("UPDATE users SET deleted_at = now() WHERE id = :u"), {"u": _U2})
 
-    chains: list[list[tuple]] = []
+    sent: list[tuple] = []
 
-    class _Chain:
-        def __init__(self, *tasks) -> None:
-            self.tasks = tasks
+    def apply_async(self, **_):
+        assert self.options["expires"] < 3600  # 매시간 쌓이지 않는다
+        sent.append((self.args[0], self.kwargs["send_notification"]))
+        if self.args[0] == "summ_ob_w1":
+            raise dispatch.BrokerError("down")  # 하나를 못 보내도 나머지는 보낸다
 
-        def apply_async(self, **kw):
-            assert all(t.options["expires"] < 3600 for t in self.tasks)  # 매시간 쌓이지 않는다
-            chains.append([(t.args[0], t.kwargs["send_notification"]) for t in self.tasks])
-
-    monkeypatch.setattr(dispatch, "celery_chain", _Chain)
+    monkeypatch.setattr(dispatch.Signature, "apply_async", apply_async)
     await dispatch._resend_stale_pending(factory, datetime.now(UTC))
-    # 재료(주간)부터, 알림은 마지막 하나만. 멈춘 '만드는 중' 은 다시 시작할 수 있게 되돌린다.
-    assert chains == [[("summ_ob_w1", False), ("summ_ob_w2", False), ("summ_ob_m", True)]]
+    # 주간부터, 알림은 마지막 하나만. 멈춘 '만드는 중' 은 다시 시작할 수 있게 되돌린다.
+    assert sent == [("summ_ob_w1", False), ("summ_ob_w2", False), ("summ_ob_m", True)]
     async with factory.begin() as s:
         rows = await s.execute(text("SELECT id, status FROM retro_summaries"))
         status = dict(rows.tuples().all())
@@ -890,8 +889,8 @@ async def test_one_users_failure_does_not_stop_the_next(factory, monkeypatch):
     monkeypatch.setattr(
         dispatch, "TRIGGER_HOUR", datetime.now(ZoneInfo("Asia/Seoul")).hour
     )
-    monkeypatch.setattr(dispatch, "_resolve_schedule_type", lambda *a: "weekly")
-    monkeypatch.setattr(dispatch, "_build_chain_for_user", build)
+    monkeypatch.setattr(dispatch, "_due_types", lambda *a: [SummaryType.WEEKLY])
+    monkeypatch.setattr(dispatch, "_build_tasks_for_user", build)
     monkeypatch.setattr(dispatch, "_resend_stale_pending", resend)
     monkeypatch.setattr(dispatch, "get_worker_session_factory", lambda: factory)
     await dispatch.dispatch_summaries_for_tz_task.run()

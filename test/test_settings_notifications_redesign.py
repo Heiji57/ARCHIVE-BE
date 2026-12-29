@@ -37,7 +37,7 @@ from app.shared.infrastructure.auth.jwt import (
     create_unsubscribe_token,
     decode_unsubscribe_token,
 )
-from app.worker.tasks.dispatch_summaries_for_tz import _resolve_schedule_type
+from app.worker.tasks.dispatch_summaries_for_tz import _due_types
 from app.worker.tasks.reminders import (
     day_end_reminder_ready,
     due_reminder_ready,
@@ -272,9 +272,9 @@ def test_week_start_of_and_weeks_by_month_sunday():
 
 
 def test_weekly_trigger_follows_week_start():
-    assert _resolve_schedule_type(date(2026, 11, 16), "mon") == "weekly"
-    assert _resolve_schedule_type(date(2026, 11, 15), "mon") is None
-    assert _resolve_schedule_type(date(2026, 11, 15), "sun") == "weekly"
+    assert _due_types(date(2026, 11, 16), "mon") == [SummaryType.WEEKLY]
+    assert _due_types(date(2026, 11, 15), "mon") == []
+    assert _due_types(date(2026, 11, 15), "sun") == [SummaryType.WEEKLY]
 
 
 def test_manual_weekly_period_uses_week_start():
@@ -320,25 +320,6 @@ def test_push_key_keeps_monday_weeks_and_reads_sunday_weeks():
 
 
 # ── 리뷰 반영 ───────────────────────────────────────────────────────────────
-
-
-async def test_month_weeks_overlapping_old_alignment_are_skipped():
-    from types import SimpleNamespace
-
-    from app.worker.tasks.dispatch_summaries_for_tz import _covered_by_other_weeks
-
-    class _Repo:
-        async def find_overlapping(self, user_id, summary_type, start, end):
-            # 주 시작을 바꾸기 전(월요일 정렬)에 만든 주간 요약
-            return [SimpleNamespace(period_start=date(2026, 11, 2), period_end=date(2026, 11, 8))]
-
-    weeks = [
-        (date(2026, 11, 1), date(2026, 11, 7)),  # 새(일요일) 경계 — 옛 요약과 겹침
-        (date(2026, 11, 8), date(2026, 11, 14)),  # 하루 겹침
-        (date(2026, 11, 15), date(2026, 11, 21)),
-    ]
-    covered = await _covered_by_other_weeks(_Repo(), "usr_1", weeks)  # type: ignore[arg-type]
-    assert covered == {weeks[0], weeks[1]}
 
 
 def test_deferred_summary_notification_payload_keeps_summary_id():

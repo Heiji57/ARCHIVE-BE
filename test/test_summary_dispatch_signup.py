@@ -1,7 +1,7 @@
 """자동 정리는 가입 전의 빈 기간을 만들지 않는다 — 실제 DB.
 
 건너뛰는 기간 = 마지막 날이 가입일(사용자 tz)보다 앞 **이고** 요약 소스(회고, 진행 중·완료 할 일)가
-없음. 둘 중 하나라도 아니면 예전과 같이 만든다.
+없음. 주간·월간·연간이 같다. 둘 중 하나라도 아니면 예전과 같이 만든다.
 """
 from datetime import UTC, date, datetime
 
@@ -11,6 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.shared.infrastructure.database.models  # noqa: F401  (FK 대상 테이블 등록)
+from app.retrospective.domain.models.value_objects import SummaryType
 from app.retrospective.infrastructure.persistence.repositories.retro_summary_repo import (
     RetroSummaryRepository,
 )
@@ -68,14 +69,14 @@ async def _todo(f, day: str, status: str) -> None:
 async def _build(f, kind: str, today: date, signup: date) -> set[tuple[str, date]]:
     """dispatcher 가 만든 (종류, 시작일) — 만든 task 수와 행 수가 같은지도 본다."""
     async with f.begin() as s:
-        tasks = await dispatch._build_chain_for_user(
+        tasks = await dispatch._build_tasks_for_user(
             RetroSummaryRepository(s),
             _U,
-            kind,
+            [SummaryType(kind)],
             today,
-            "mon",
             signup,
             lambda start, end: dispatch._source_days(s, _U, start, end),
+            lambda start, end: dispatch._has_daily_records(s, _U, start, end),
         )
     async with f() as s:
         rows = await s.execute(
@@ -87,42 +88,32 @@ async def _build(f, kind: str, today: date, signup: date) -> set[tuple[str, date
     return made
 
 
-_DEC_WEEKS = {("weekly", date(2026, 12, d)) for d in (14, 21, 28)}
+_PERIODS = {
+    "monthly": (date(2027, 1, 1), ("monthly", date(2026, 12, 1)), "2026-12-04", date(2026, 12, 31)),
+    "annual": (date(2027, 1, 1), ("annual", date(2026, 1, 1)), "2026-03-04", date(2026, 12, 31)),
+}
 
 
-async def test_annual_for_december_signup_starts_at_signup(factory):
-    made = await _build(factory, "annual", date(2027, 1, 1), date(2026, 12, 16))
+@pytest.mark.parametrize("kind", ["monthly", "annual"])
+async def test_period_holding_signup_is_made_without_records(factory, kind):
+    today, expected, _, end = _PERIODS[kind]
 
-    # 가입일(수)이 든 12/14 주부터, 12월 월간, 연간. 1~11월과 12/7 주는 없다.
-    # 12/28 주는 majority-day 로 12월 것이다.
-    assert made == _DEC_WEEKS | {("monthly", date(2026, 12, 1)), ("annual", date(2026, 1, 1))}
-
-
-# 1/1(금) 가입이면 12/28 주(1/3 끝)는 가입일이 든 기간이라 만든다.
-_WEEK_HOLDING_JAN_1 = ("weekly", date(2026, 12, 28))
+    assert await _build(factory, kind, today, end) == {expected}
 
 
-async def test_annual_after_the_year_makes_only_the_week_holding_signup(factory):
-    assert await _build(factory, "annual", date(2027, 1, 1), date(2027, 1, 1)) == {
-        _WEEK_HOLDING_JAN_1
-    }
+@pytest.mark.parametrize("kind", ["monthly", "annual"])
+@pytest.mark.parametrize(
+    ("record", "made"),
+    [(None, False), ("retro", True), ("done", True), ("in-progress", True), ("not-start", False)],
+)
+async def test_period_before_signup_needs_retro_or_started_todo(factory, kind, record, made):
+    today, expected, day, _ = _PERIODS[kind]
+    if record == "retro":
+        await _retro(factory, day)
+    elif record:
+        await _todo(factory, day, record)
 
-
-async def test_annual_long_after_the_year_makes_nothing(factory):
-    assert await _build(factory, "annual", date(2027, 1, 1), date(2027, 2, 1)) == set()
-
-
-async def test_backdated_retro_keeps_week_month_and_year(factory):
-    await _retro(factory, "2026-03-04")
-
-    made = await _build(factory, "annual", date(2027, 1, 1), date(2027, 1, 1))
-
-    assert made == {
-        ("weekly", date(2026, 3, 2)),
-        ("monthly", date(2026, 3, 1)),
-        ("annual", date(2026, 1, 1)),
-        _WEEK_HOLDING_JAN_1,
-    }
+    assert await _build(factory, kind, today, today) == ({expected} if made else set())
 
 
 @pytest.mark.parametrize(
@@ -143,51 +134,6 @@ async def test_weekly_signup_midweek_and_on_the_next_day(factory):
     assert await _build(factory, "weekly", date(2026, 12, 14), date(2026, 12, 13)) == {
         ("weekly", date(2026, 12, 7))
     }
-
-
-async def test_monthly_signup_midmonth_skips_earlier_weeks(factory):
-    made = await _build(factory, "monthly", date(2027, 1, 1), date(2026, 12, 16))
-
-    assert made == _DEC_WEEKS | {("monthly", date(2026, 12, 1))}
-
-
-async def test_monthly_signup_after_month_keeps_week_holding_signup(factory):
-    # 12월 귀속 주 중 12/28 주만 1/3 에 끝나 가입일(1/1)이 들어 있다. 12월 월간은 없다.
-    assert await _build(factory, "monthly", date(2027, 1, 1), date(2027, 1, 1)) == {
-        ("weekly", date(2026, 12, 28))
-    }
-
-
-async def test_completed_weekly_summary_counts_as_month_source(factory):
-    async with factory.begin() as s:
-        await s.execute(
-            text(
-                "INSERT INTO retro_summaries (id, user_id, summary_type, period_start,"
-                " period_end, status, content, created_at) VALUES ('summ_signup_w', :u,"
-                " 'weekly', '2026-11-09', '2026-11-15', 'completed', 'x', now())"
-            ),
-            {"u": _U},
-        )
-
-    async with factory.begin() as s:
-        tasks = await dispatch._build_chain_for_user(
-            RetroSummaryRepository(s), _U, "monthly", date(2026, 12, 1), "mon",
-            date(2026, 12, 1), lambda start, end: dispatch._source_days(s, _U, start, end),
-        )
-
-    async with factory() as s:
-        rows = await s.execute(
-            text("SELECT summary_type, period_start, status FROM retro_summaries"
-                 " WHERE user_id = :u ORDER BY 1, 2"),
-            {"u": _U},
-        )
-        got = [tuple(r) for r in rows]
-    # 11/30 주(12/6 끝)는 가입일 뒤까지라 만들고, 있던 완료 행은 그대로.
-    assert got == [
-        ("monthly", date(2026, 11, 1), "pending"),
-        ("weekly", date(2026, 11, 9), "completed"),
-    ]
-    assert len(tasks) == 1
 
 
 @pytest.mark.parametrize(
@@ -213,20 +159,15 @@ async def test_dispatcher_uses_local_signup_date(factory, monkeypatch, created_a
         def now(cls, tz=None):
             return datetime(2026, 12, 13, 16, 30, tzinfo=UTC)  # 서울 12/14 01:30
 
-    sent: list[int] = []
-
-    class _Chain:
-        def __init__(self, *tasks):
-            self._n = len(tasks)
-
-        def apply_async(self, **_):
-            sent.append(self._n)
+    sent: list[str] = []
 
     async def no_resend(*_):
         return None
 
     monkeypatch.setattr(dispatch, "datetime", _Monday1am)
-    monkeypatch.setattr(dispatch, "celery_chain", _Chain)
+    monkeypatch.setattr(
+        dispatch.Signature, "apply_async", lambda self, **_: sent.append(self.args[0])
+    )
     monkeypatch.setattr(dispatch, "_resend_stale_pending", no_resend)
     monkeypatch.setattr(dispatch, "get_worker_session_factory", lambda: factory)
 
@@ -241,5 +182,5 @@ async def test_dispatcher_uses_local_signup_date(factory, monkeypatch, created_a
             {"u": _U},
         )
     assert count == int(made_weekly)
-    assert sent == ([1] if made_weekly else [])
+    assert len(sent) == int(made_weekly)
     assert last == date(2026, 12, 14)  # 만들 것이 없어도 실행일은 남긴다

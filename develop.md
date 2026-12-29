@@ -1750,9 +1750,9 @@ celery_app.conf.beat_schedule = {
 1. `user_settings`에서 `auto_summary_* = true` 사용자 + `users.timezone` JOIN 조회
 2. 각 사용자에 대해 `now_utc.astimezone(ZoneInfo(user.tz)).hour == 1` 검사
 3. `last_summary_date_local`와 현재 현지 날짜가 같으면 skip (DST fall-back 중복 방지)
-4. 현지 날짜로 schedule type 결정 (1/1 → annual, 매월 1일 → monthly, 월요일 → weekly)
-5. `auto_summary_*` 플래그와 schedule type 매칭 확인
-   - 마지막 날이 가입일(사용자 tz)보다 앞이고 소스(회고, 진행 중·완료 할 일, 쓸 수 있는 하위 요약)가 없는 기간은 요약 행도 task 도 만들지 않는다. 있던 행은 그대로이고 수동 생성은 영향이 없다.
+4. 현지 날짜로 그날 차례인 종류를 모두 결정 (1/1 → annual, 매월 1일 → monthly(1/1 포함), 주 시작 요일 → weekly)
+5. 그중 `auto_summary_*` 를 켠 종류마다 task 하나씩 — 서로 기대지 않으며 따로 보낸다(chain 없음). 알림은 그날 가장 긴 기간 하나만
+   - 마지막 날이 가입일(사용자 tz)보다 앞이고 소스(회고, 진행 중·완료 할 일 — 월간·연간의 회고는 본문이 있는 일일 회고)가 없는 기간은 요약 행도 task 도 만들지 않는다. 있던 행은 그대로이고 수동 생성은 영향이 없다.
 6. fan-out 시 사용자별 결정적 지터 적용 — `countdown = hash(user_id) % SUMMARY_JITTER_SECONDS`
 7. `last_summary_date_local` 갱신
 8. 3~24시간 된 PENDING·IN_PROGRESS 요약을 다시 보냄 — 보내지 못했거나 사라진 작업, 워커가 죽어 멈춘 것
@@ -1772,13 +1772,15 @@ celery_app.conf.beat_schedule = {
 
 | summary_type | Strategy | 데이터 소스 |
 |---|---|---|
-| `weekly`  | `EntriesOnlyStrategy`   | 그 주의 일일 entry 전부 |
-| `monthly` | `MonthlyHybridStrategy` | 주마다: weekly summary 있으면 그것, 없으면 entries. weekly 가 있어도 갱신 이후 추가된 entry 가 있으면 자동 첨부 (방식 B) — 데이터 손실 0 |
-| `annual`  | `AnnualHybridStrategy`  | 월마다: monthly summary 있으면 그것, 없으면 그 달의 weekly summaries 로 보강. 둘 다 없으면 해당 월 스킵 |
+| `weekly`  | `EntriesAndTodosStrategy` | 그 주의 entry 전부 + 진행 중·완료 todo |
+| `monthly` | `DailyRecordsStrategy` | 날마다: 본문이 있는 일일 회고, 없으면 그날의 진행 중·완료 todo 제목 |
+| `annual`  | `DailyRecordsStrategy` | monthly 와 같고 기간만 1년 |
 
-자동 dispatcher 의 chain 구조는 weekly → monthly → annual 순서로 enqueue 되므로, 하위 단계 결과가 상위 단계에서 자동 활용된다.
+월간·연간은 하위 요약을 읽지 않으므로 종류 사이에 순서가 없다. 조회는 기간당 회고 1번·todo 1번이다.
 
-**소스가 없는 기간**: strategy 의 `build_prompt` 가 `None` 을 돌려주면(주간 = 회고·in-progress/done 할일 0건 — 캘린더 일정만 있어도 해당, 월간/연간 = 사용 가능한 하위 요약·회고 0건) task 는 Gemini 를 부르지 않고 locale 별 안내 문구로 `complete(..., is_empty=True)` 하며 알림을 보내지 않는다(SSE completed 는 보냄). `is_empty` 하위 요약은 상위 요약의 입력에서 빠진다 — 월간은 그 주를 "주간 요약 없음" 으로 보고 회고 원문을 읽으므로, 나중에 과거 날짜로 쓴 회고도 반영된다.
+**월간·연간 입력 길이** (`prompt_builder.py`): 본문 상한은 월간 120,000자, 연간 500,000자. 넘으면 하루치마다 상한을 둬 모든 날을 남긴다. 회고를 먼저 남기고 todo 는 남는 자리(넘칠 때 최소 20%)에 넣는다. 캘린더 일정은 그러고도 남은 자리에만. 연간 500,000자는 Gemini 2.5 Flash 입력 한도(1,048,576 토큰) 안이지만, `GEMINI_TIMEOUT_MS`(60초) 안에 끝나는지는 실제 호출로 확인하지 않았다.
+
+**소스가 없는 기간**: strategy 의 `build_prompt` 가 `None` 을 돌려주면(주간 = 회고·in-progress/done 할일 0건 — 캘린더 일정만 있어도 해당, 월간/연간 = 본문 있는 일일 회고·in-progress/done 할일 0건) task 는 Gemini 를 부르지 않고 locale 별 안내 문구로 `complete(..., is_empty=True)` 하며 알림을 보내지 않는다(SSE completed 는 보냄).
 
 ### AI 비용 관리 — 사용량 로깅·한도·운영 체크리스트
 
@@ -1800,7 +1802,7 @@ docker-compose logs --no-log-prefix worker-ai server \
 
 **운영 체크리스트** (코드 밖):
 - 개발/운영 **GCP 프로젝트와 `GOOGLE_API_KEY` 를 분리**한다. 무료 티어 한도(모델당 일 20회 수준)는 프로젝트 단위라, 로컬 개발·테스트가 같은 키를 쓰면 운영 요약이 429 로 멈춘다. 운영 키는 **유료 티어**여야 한다 — 사용자 20명만 넘어도 월요일 자동 주간 요약이 무료 한도를 넘는다.
-- GCP 결제 **예산 알림**(50% / 90% / 100%)을 건다. 기준은 일 평균이 아니라 비용이 몰리는 날(월요일 = 주간, 매월 1일 = 월간, 1월 1일 = 연간 + 누락 주간·월간 보충)로 잡는다.
+- GCP 결제 **예산 알림**(50% / 90% / 100%)을 건다. 기준은 일 평균이 아니라 비용이 몰리는 날(월요일 = 주간, 매월 1일 = 월간, 1월 1일 = 연간 + 12월 월간, 주 시작 요일이면 주간까지)로 잡는다.
 
 ### Summary 생성 사전 점검 — `GET /summaries/readiness`
 

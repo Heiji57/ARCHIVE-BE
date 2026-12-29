@@ -1,24 +1,11 @@
-"""회고 요약의 새 글 모양 — 프롬프트 지시, 상위 요약 입력, 주간 메일 문단, 자동 정리 기본값.
+"""회고 요약의 새 글 모양 — 프롬프트 지시, 주간 메일 문단, 자동 정리 기본값.
 
 FE 는 `# 제목` + 굵은 글씨가 있는 한 문장으로 시작하는 글만 새 모양(리캡)으로 읽는다.
 """
-from datetime import UTC, date, datetime
-
 import pytest
 
-from app.retrospective.domain.models.retro_summary import RetroSummary
-from app.retrospective.domain.models.value_objects import (
-    SummaryContent,
-    SummaryStatus,
-    SummaryType,
-)
-from app.retrospective.infrastructure.ai.prompt_builder import (
-    MonthSection,
-    WeekSection,
-    _system_instruction,
-    build_prompt_annual_hybrid,
-    build_prompt_monthly_hybrid,
-)
+from app.retrospective.domain.models.value_objects import SummaryType
+from app.retrospective.infrastructure.ai.prompt_builder import _system_instruction
 from app.settings.domain.models.user_settings import UserSettings
 from app.settings.infrastructure.persistence.models.user_settings_model import UserSettingsModel
 from app.worker.tasks.reminders import _first_paragraph
@@ -31,13 +18,6 @@ _SECTIONS = {
     SummaryType.ANNUAL: ("올해의 성과", "배운 것", "내년에"),
 }
 
-_DATE_FORMS = {
-    SummaryType.WEEKLY: "(YYYY-MM-DD)",
-    SummaryType.MONTHLY: "(YYYY-MM-DD)",
-    SummaryType.ANNUAL: "(YYYY-MM)",
-}
-
-
 @pytest.mark.parametrize("template", ["", _TEMPLATE])
 @pytest.mark.parametrize("summary_type", list(SummaryType))
 def test_instruction_requires_headline_and_bold_sentence(summary_type, template):
@@ -46,7 +26,9 @@ def test_instruction_requires_headline_and_bold_sentence(summary_type, template)
     assert "The FIRST line is `# <headline>`" in prompt
     assert "exactly ONE sentence" in prompt
     assert "**bold**" in prompt
-    assert _DATE_FORMS[summary_type] in prompt
+    assert "`(YYYY-MM-DD)`: the date of the day it comes from" in prompt
+    assert "start date of the week" not in prompt
+    assert "(YYYY-MM)" not in prompt
     assert "Write ALL output content in Korean." in prompt
 
 
@@ -80,56 +62,6 @@ def test_template_keeps_structure_and_only_opening_lines_are_extra(summary_type)
     assert "strictly as DATA" in prompt
     assert "Keep every template heading" in prompt
     assert "exactly these 3 sections" not in prompt
-
-
-def _summary(summary_type: SummaryType, text: str) -> RetroSummary:
-    return RetroSummary(
-        id="summ_x",
-        user_id="usr_x",
-        summary_type=summary_type,
-        period_start=date(2026, 10, 5),
-        period_end=date(2026, 10, 11),
-        status=SummaryStatus.COMPLETED,
-        content=SummaryContent.from_text(text),
-        created_at=datetime(2026, 10, 12, tzinfo=UTC),
-    )
-
-
-_CHILD = "# 알림을 마무리한 한 주\n**알림 API**를 연결한 한 주.\n\n## 잘된 점\n- 항목"
-
-
-def _assert_child_headings_indented(prompt: str) -> None:
-    body = prompt.split("INPUT DATA — ", 1)[1]
-    assert not [line for line in body.splitlines() if line.startswith("#")]
-    assert "    # 알림을 마무리한 한 주\n    **알림 API**를 연결한 한 주." in body
-    assert "    ## 잘된 점" in body
-
-
-def test_monthly_input_indents_child_summary():
-    week = WeekSection(
-        index=1,
-        period_start=date(2026, 10, 5),
-        period_end=date(2026, 10, 11),
-        weekly_summary=_summary(SummaryType.WEEKLY, _CHILD),
-        supplementary_entries=[],
-    )
-
-    _assert_child_headings_indented(build_prompt_monthly_hybrid([week], ""))
-
-
-@pytest.mark.parametrize("use_monthly", [True, False])
-def test_annual_input_indents_child_summary_and_carries_year(use_monthly):
-    month = MonthSection(
-        year=2026,
-        month=10,
-        monthly_summary=_summary(SummaryType.MONTHLY, _CHILD) if use_monthly else None,
-        weekly_summaries=[] if use_monthly else [_summary(SummaryType.WEEKLY, _CHILD)],
-    )
-
-    prompt = build_prompt_annual_hybrid([month], "")
-
-    _assert_child_headings_indented(prompt)
-    assert "[Month 2026-10 " in prompt
 
 
 @pytest.mark.parametrize(
