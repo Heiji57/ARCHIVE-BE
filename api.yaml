@@ -1459,8 +1459,9 @@ paths:
           - 최근 30일에 이 할 일의 추천을 `not_needed` 로 넘긴 적이 없고 넘긴 날이 2일 미만
           빠진 할 일은 바꾸지 않는다(`GET /todos?overdue=true` 에는 그대로).
           행동은 `[schedule?, to_today, to_tomorrow]`. 평소 하던 시간대를 배웠으면(증거 5건 이상) 오늘의 빈 칸을 찾아
-          `slot` 과 `schedule` 을 붙인다(free_slot 과 같은 칸·길이 규칙, free_slot 이 먼저 칸을 갖고 최대 3개).
-          그 칸이 평소 시간대면 `reasonCode: overdue_usual_time`
+          `slot` 과 `schedule` 을 붙인다(free_slot 과 같은 칸·길이 규칙 — 시간이 있던 일은 원래 길이, free_slot 이 먼저 칸을 갖고 최대 3개).
+          그 칸이 평소 시간대면 `reasonCode: overdue_usual_time`.
+          추천을 본 뒤 끝냈거나 오늘 이후로 옮긴 일이면 적용은 422 `AI_SUGGESTION_ACTION_INVALID`
         - `habit`: **습관** — 오늘 할 일에 없지만 비슷한 때 자주 끝낸 일(조회 날짜가 오늘이고 행동 학습을 켠 때만, 최대 2개)
           - 최근 56일에 끝낸 할 일을 제목(공백·대소문자 무시)으로 묶는다. 반복 일정·초대 일정(`google_invite`) 제외
           - 오늘과 같은 요일에 3일 이상 끝냈고 그중 하나가 최근 21일 안이거나, 최근 14일 중 5일 이상

@@ -276,6 +276,32 @@ async def test_schedule_apply_undo_and_busy_slot(factory):
     assert done.status == "applied"
 
 
+async def test_schedule_keeps_the_length_of_a_timed_todo(factory):
+    await _evidence(factory)
+    await _todo(factory, "todo_long", "보고서", 1, start=_kst(14, back=1), minutes=120)
+    (g,) = _kind(await _get(factory), "overdue")
+    slot = g.payload["slot"]
+    length = datetime.fromisoformat(slot["end"]) - datetime.fromisoformat(slot["start"])
+    assert length == timedelta(minutes=120)
+
+
+@pytest.mark.parametrize("change", ["status = 'done'", f"date_key = '{_day(-7)}'"])
+async def test_move_refused_when_todo_was_handled_meanwhile(factory, change):
+    """목록을 연 뒤 다른 곳에서 끝냈거나 뒤로 옮긴 일은 끌어오지 않는다 — 묶음은 전부 그대로."""
+    await _todo(factory, "todo_a", "a", 1)
+    await _todo(factory, "todo_b", "b", 1)
+    rows = _kind(await _get(factory), "overdue")
+    async with factory.begin() as s:
+        await s.execute(text(f"UPDATE todos SET {change} WHERE id = 'todo_a'"))
+    with pytest.raises(AiSuggestionActionInvalidException):
+        async with factory.begin() as s:
+            await ApplySuggestionsBatchUseCase(_svc(s)).execute(
+                _USER, [r.id for r in rows], "to_today", now=_NOW
+            )
+    assert (await _todo_row(factory, "todo_a")).date_key != _day(0)
+    assert (await _todo_row(factory, "todo_b")).date_key == _day(1)
+
+
 # ── 습관 ────────────────────────────────────────────────────────────────────
 
 

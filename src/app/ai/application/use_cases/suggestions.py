@@ -32,6 +32,7 @@ from app.ai.domain.services.suggestion_rules import (
     HISTORY_DAYS,
     MESSENGER_MAX_OVERDUE,
     MISSED_WINDOW_DAYS,
+    MOVE_CODES,
     commit_match_suggestions,
     free_slot_suggestions,
     habit_suggestions,
@@ -405,6 +406,16 @@ class ApplySuggestionUseCase:
             # 내려놓기(옛 행) — 반복 회차는 휴지통으로 보낼 수 없다.
             if action.code == "drop" and current.recurring:
                 raise AiSuggestionActionInvalidException("Recurring todos cannot be dropped.")
+            # 추천을 본 뒤 끝냈거나 오늘 이후로 옮긴 일은 끌어오지 않는다.
+            if (
+                suggestion.kind == "overdue"
+                and action.code in MOVE_CODES
+                and (
+                    not current.is_open
+                    or (current.due_date_key or current.date_key) >= suggestion.date_key
+                )
+            ):
+                raise AiSuggestionActionInvalidException("The todo is no longer overdue.")
         if action.code in _SLOT_ACTIONS:
             await self._check_slot_still_free(
                 user_id, suggestion, now or datetime.now(UTC), patch

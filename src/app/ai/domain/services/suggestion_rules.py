@@ -53,7 +53,7 @@ MAX_FREE_SLOT = 3
 MAX_COMMIT_MATCH = 3
 _SLOT_GRANULARITY = timedelta(minutes=15)
 _GAP_GRANULARITY = timedelta(minutes=5)  # 메신저의 "지금부터" 빈 구간
-_MOVE_CODES = ("to_today", "to_tomorrow", "schedule")
+MOVE_CODES = ("to_today", "to_tomorrow", "schedule")
 
 _TEXT: dict[str, dict[str, str]] = {
     "ko": {
@@ -144,7 +144,7 @@ def missed_todos(
         if deferrals.get(todo.id, 0) >= DEFER_LIMIT:
             return False
         mine = rows.get(todo.id, [])
-        moves = sum(r.status == "applied" and _action_code(r) in _MOVE_CODES for r in mine)
+        moves = sum(r.status == "applied" and _action_code(r) in MOVE_CODES for r in mine)
         return moves < SUGGESTED_MOVE_LIMIT and not _dismissed_too_often(mine)
 
     return [t for t in overdue if is_missed(t)]
@@ -203,7 +203,8 @@ def schedule_overdue(
 ) -> list[SuggestionCandidate]:
     """평소 하던 시간대를 배웠으면 놓친 할 일(최대 `MAX_OVERDUE_SLOT`)에 오늘의 빈 칸을 붙인다.
 
-    `busy` = 오늘의 시간 있는 할 일과 빈 칸 추천이 먼저 가져간 칸. 칸·길이 규칙은 free_slot 과 같다.
+    `busy` = 오늘의 시간 있는 할 일과 빈 칸 추천이 먼저 가져간 칸. 칸·길이 규칙은 free_slot 과 같고,
+    이미 시간이 있던 일은 그 길이를 지킨다.
     """
     taken = list(busy)
     out: list[SuggestionCandidate] = []
@@ -213,10 +214,12 @@ def schedule_overdue(
         if placed >= MAX_OVERDUE_SLOT or profile is None:
             out.append(c)
             continue
-        minutes, _ = estimate_minutes(model, c.tag, default_minutes)
-        found = _usual_slot(
-            work_start, work_end, taken, timedelta(minutes=minutes), profile[0], now
-        )
+        todo = todos[c.todo_id]
+        if todo.start_time is not None and todo.end_time is not None:
+            length = todo.end_time - todo.start_time
+        else:
+            length = timedelta(minutes=estimate_minutes(model, c.tag, default_minutes)[0])
+        found = _usual_slot(work_start, work_end, taken, length, profile[0], now)
         if found is None:
             out.append(c)
             continue
@@ -227,7 +230,7 @@ def schedule_overdue(
         local_end = end.astimezone(work_start.tzinfo)
         reason, reason_code = c.reason, c.reason_code
         if is_usual_hour(profile[0], local_start.hour):
-            due = _due(todos[c.todo_id])
+            due = _due(todo)
             usual = t["usual_time"].format(hour=local_start.hour)
             reason = f"{t['missed_usual'].format(md=_md(due))} · {usual}"
             reason_code = "overdue_usual_time"
