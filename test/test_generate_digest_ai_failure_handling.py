@@ -8,6 +8,7 @@
 - 재시도해도 같은 실패(RequestRejected / EmptyResponse)는 재시도 없이 FAILED.
 - safety filter 빈 응답에 DigestNotFoundException(404 의미)을 빌려 쓰던 오용 제거.
 """
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +19,7 @@ from app.shared.domain.exceptions.external import (
     AIRequestRejectedException,
     AIServiceUnavailableException,
 )
+from app.topic.domain.models.topic import TopicDigest
 from app.topic.domain.models.value_objects import DigestStatus
 
 
@@ -43,7 +45,11 @@ class _DigestRepo:
         self._state = state
 
     async def find_by_id(self, digest_id, user_id):
-        return SimpleNamespace(status=self._state["status"])
+        now = datetime.now(UTC)
+        return TopicDigest(
+            id=digest_id, topic_id="top_1", user_id=user_id, status=self._state["status"],
+            created_at=now, updated_at=self._state.get("updated_at", now),
+        )
 
     async def update_status(self, digest_id, status, content=None):
         self._state["status"] = status
@@ -156,6 +162,33 @@ async def test_retry_run_is_not_blocked_by_its_own_in_progress_status(monkeypatc
     state["status"] = DigestStatus.IN_PROGRESS
     await task.run("dig_1", "top_1", "usr_1")
     assert reached_ai == []
+
+    # 오래 멈춘 IN_PROGRESS(워커가 죽음)는 이어받는다.
+    state["updated_at"] = datetime.now(UTC) - timedelta(minutes=31)
+    with pytest.raises(AIRequestRejectedException):
+        await task.run("dig_1", "top_1", "usr_1")
+    assert reached_ai == [True]
+
+
+async def test_first_digest_waits_until_the_request_commits(monkeypatch):
+    """워커가 요청 커밋보다 먼저 돌면 행이 안 보인다 — 끝내지 말고 잠시 뒤 다시 맡긴다."""
+
+    class _Missing(_DigestRepo):
+        async def find_by_id(self, digest_id, user_id):
+            return None
+
+    sent: list[dict] = []
+    task = digest_module.generate_digest_task
+    monkeypatch.setattr(digest_module, "get_worker_session_factory", lambda: _Factory())
+    monkeypatch.setattr(digest_module, "TopicDigestRepository", lambda s: _Missing({}))
+    monkeypatch.setattr(task, "apply_async", lambda **kw: sent.append(kw))
+
+    await task.run("dig_1", "top_1", "usr_1")
+    assert sent[0]["args"] == ["dig_1", "top_1", "usr_1"]
+    assert sent[0]["kwargs"] == {"wait_attempt": 1} and sent[0]["queue"] == "ai_tasks"
+    # 끝까지 안 보이면(롤백) 그만둔다
+    await task.run("dig_1", "top_1", "usr_1", wait_attempt=digest_module._ROW_WAIT_RETRIES)
+    assert len(sent) == 1
 
 
 @pytest.mark.parametrize("exc_type", [AIRequestRejectedException, AIEmptyResponseException])

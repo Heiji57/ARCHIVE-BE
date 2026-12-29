@@ -1,3 +1,4 @@
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Literal
 
@@ -17,7 +18,7 @@ class PushOutcome:
 
     result_gid: push_success 시 반영할 Google event id.
     newly_created: 이번 시도에서 새로 만든 이벤트인지 — finalize 가 race 로 실패(0행)할 때
-      orphan(중복) 정리 대상 판단에 사용(gid_at_claim 과 다른 새 이벤트만 삭제).
+      삭제 outbox 에 적을지 판단에 사용(gid_at_claim 과 다른 새 이벤트만 삭제).
     """
     kind: PushKind
     result_gid: str | None = None
@@ -34,7 +35,10 @@ class CalendarPushService:
     def __init__(self, api_client: GoogleCalendarApiClient) -> None:
         self._api = api_client
 
-    async def push_one(self, access_token: str, todo: Todo) -> PushOutcome:
+    async def push_one(
+        self, access_token: str, todo: Todo, deleting: AbstractSet[str] = frozenset()
+    ) -> PushOutcome:
+        """deleting: 곧 지울 일정 — 이 할 일의 표시가 있어도 이어 붙이지 않고 새로 만든다."""
         if todo.push_intent == "delete":
             return await self._delete(access_token, todo)
         # exception row (series_id non-null) → instance patch 경로.
@@ -42,8 +46,8 @@ class CalendarPushService:
         if todo.series_id and todo.master_google_event_id and (
             todo.original_start_time or todo.original_date_key
         ):
-            return await self._push_exception_instance(access_token, todo)
-        return await self._push(access_token, todo)
+            return await self._push_exception_instance(access_token, todo, deleting)
+        return await self._push(access_token, todo, deleting)
 
     async def _delete(self, access_token: str, todo: Todo) -> PushOutcome:
         # google_event_id 없으면 만든 적 없는 것 — 삭제 없이 성공 처리(완전 unlink).
@@ -51,7 +55,9 @@ class CalendarPushService:
             await self._api.delete_event(access_token, todo.google_event_id)
         return PushOutcome(kind="delete_success")
 
-    async def _push(self, access_token: str, todo: Todo) -> PushOutcome:
+    async def _push(
+        self, access_token: str, todo: Todo, deleting: AbstractSet[str]
+    ) -> PushOutcome:
         ev = self._to_write(todo)
         gid_at_claim = todo.google_event_id
 
@@ -63,14 +69,18 @@ class CalendarPushService:
 
         # gid 없음 또는 update 404 → 우선 archiveTodoId 로 기존 이벤트 재조회(중복 방지).
         # (create 성공 후 finalize 전 크래시 → 재시도 중복 생성 윈도우 차단)
-        existing = await self._api.find_event_id_by_archive_todo_id(access_token, todo.id)
+        existing = await self._api.find_event_id_by_archive_todo_id(
+            access_token, todo.id, deleting
+        )
         if existing is not None:
             return PushOutcome("push_success", result_gid=existing, newly_created=False)
 
         created_id = await self._api.create_event(access_token, ev)
         return PushOutcome("push_success", result_gid=created_id, newly_created=True)
 
-    async def _push_exception_instance(self, access_token: str, todo: Todo) -> PushOutcome:
+    async def _push_exception_instance(
+        self, access_token: str, todo: Todo, deleting: AbstractSet[str]
+    ) -> PushOutcome:
         """반복 시리즈 exception row → GCal instance PATCH.
 
         GCal instance ID = "{master_event_id}_{originalStartTimeUTC}" 형식.
@@ -86,7 +96,9 @@ class CalendarPushService:
         if updated_id is not None:
             return PushOutcome("push_success", result_gid=updated_id, newly_created=False)
         # instance 없음 → 일반 create fallback (base 가 아직 push 안 됐을 수 있음)
-        existing = await self._api.find_event_id_by_archive_todo_id(access_token, todo.id)
+        existing = await self._api.find_event_id_by_archive_todo_id(
+            access_token, todo.id, deleting
+        )
         if existing is not None:
             return PushOutcome("push_success", result_gid=existing, newly_created=False)
         created_id = await self._api.create_event(access_token, ev)

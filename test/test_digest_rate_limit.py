@@ -10,7 +10,7 @@ from app.topic.domain.exceptions.exceptions import (
     DigestAlreadyInProgressException,
     DigestRateLimitExceededException,
 )
-from app.topic.domain.models.topic import Topic, TopicDigest
+from app.topic.domain.models.topic import DIGEST_STUCK_AFTER, Topic, TopicDigest
 from app.topic.domain.models.value_objects import DigestStatus
 from app.topic.infrastructure.cache.digest_rate_limiter import DigestRateLimiter
 
@@ -145,6 +145,15 @@ async def test_in_progress_conflict_is_not_counted() -> None:
     with pytest.raises(DigestAlreadyInProgressException):
         await uc.execute(GenerateDigestCommand(user_id="usr_1", topic_id="top_1"))
     assert limiter.calls == 0
+
+
+async def test_stuck_in_progress_can_be_restarted() -> None:
+    """워커가 죽어 남은 IN_PROGRESS 가 요청을 영원히 409 로 막지 않는다."""
+    stuck = _digest(DigestStatus.IN_PROGRESS)
+    stuck.updated_at = datetime.now(UTC) - DIGEST_STUCK_AFTER
+    uc = GenerateDigestUseCase(_TopicRepo(), _DigestRepo(stuck), _CountingLimiter())  # type: ignore[arg-type]
+    digest = await uc.execute(GenerateDigestCommand(user_id="usr_1", topic_id="top_1"))
+    assert digest.status == DigestStatus.PENDING
 
 
 @pytest.mark.parametrize("existing", [None, _digest(DigestStatus.COMPLETED)])

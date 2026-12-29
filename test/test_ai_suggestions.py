@@ -53,6 +53,9 @@ from app.todo.application.use_cases.create_todo import CreateTodoUseCase
 from app.todo.application.use_cases.delete_todo import DeleteTodoUseCase
 from app.todo.application.use_cases.trash import TodoTrashUseCase
 from app.todo.application.use_cases.update_todo import UpdateTodoUseCase
+from app.todo.infrastructure.persistence.repositories.calendar_delete_outbox_repo import (
+    CalendarDeleteOutboxRepository,
+)
 from app.todo.infrastructure.persistence.repositories.todo_repo import TodoRepository
 from app.topic.infrastructure.persistence.repositories.chunk_repo import (
     TodoEmbeddingRepository,
@@ -182,8 +185,10 @@ def _svc(session) -> SuggestionService:
                 UserSettingsRepository(session),
                 CalendarRepository(session),
                 TodoEmbeddingRepository(session),
+                CalendarDeleteOutboxRepository(session),
             ),
             LearningTodoObserver(learning, UserRepository(session)),
+            CalendarDeleteOutboxRepository(session),
         ),
         _NoCommits(),
         UserSettingsRepository(session),

@@ -1,26 +1,29 @@
 """계정 삭제 뒤 작업(01 §3).
 
 - `worker.finish_account_deletion`: users.deleted_at 커밋을 확인한 뒤 토큰 표식·세션 폐기·사진 파일
-  삭제, 외부 토큰 철회 작업 넘기기. 안 보이면 잠시 뒤 다시, 끝까지 안 보이면(롤백) 아무것도 안 한다.
-- `worker.revoke_account_tokens`: GitHub·Google 토큰 철회. 실패해도 3번 다시 시도한 뒤 끝낸다.
+  삭제. 안 보이면 잠시 뒤 다시, 끝까지 안 보이면(롤백) 아무것도 안 한다.
+- `worker.revoke_account_tokens`(1분): 계정 삭제 트랜잭션이 `token_revocation_outbox` 에 적어 둔
+  GitHub·Google 토큰을 철회한다. 실패하면 간격을 늘려 다시, 24시간이 지나면 토큰을 지우고 포기한다
+  (`worker/outbox.py`).
 - `worker.purge_deleted_accounts`(하루): 지운 지 30일 지난 계정을 완전히 지운다. 아무도 가리키지
   않는 프로필 사진 파일도 정리한다.
 """
 
-import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 import structlog
 from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.auth.application.services.session_service import SessionService
 from app.auth.application.use_cases.delete_account import FinishAccountDeletionUseCase
 from app.auth.infrastructure.cache.auth_token import AuthTokenCache
-from app.auth.infrastructure.external.account_deletion import (
-    REVOKE_TOKENS_KEY,
-    RedisDeletedAccountMarker,
+from app.auth.infrastructure.external.account_deletion import RedisDeletedAccountMarker
+from app.auth.infrastructure.persistence.models.token_revocation_model import TokenRevocationModel
+from app.auth.infrastructure.persistence.repositories.token_revocation_repo import (
+    TokenRevocationRepository,
 )
 from app.auth.infrastructure.storage.avatar_storage import (
     SweepableAvatarStorage,
@@ -34,11 +37,11 @@ from app.user.infrastructure.persistence.account_purge import purge_unlinked_use
 from app.user.infrastructure.persistence.repositories.user_repo import UserRepository
 from app.worker.celery_app import celery_app
 from app.worker.db import get_worker_session_factory
+from app.worker.outbox import BATCH, run_one
 
 _log = structlog.get_logger(__name__)
 
 ACCOUNT_RETENTION = timedelta(days=30)
-_REVOKE_RETRIES = 3
 _TIMEOUT = httpx.Timeout(10.0)
 
 
@@ -70,7 +73,7 @@ _ORPHAN_AVATAR_AGE_SECONDS = 86400  # 방금 올린(아직 커밋 전일 수 있
 
 @celery_app.task(name="worker.finish_account_deletion", bind=True, max_retries=_FINISH_RETRIES)
 async def finish_account_deletion_task(
-    self: Any, user_id: str, avatar_key: str | None, tokens_ref: str | None
+    self: Any, user_id: str, avatar_key: str | None
 ) -> None:
     settings = get_settings()
     async with get_worker_session_factory().begin() as session:
@@ -83,8 +86,6 @@ async def finish_account_deletion_task(
                 raise self.retry(countdown=1)
             # 끝까지 안 보이면 요청이 롤백된 것 — 계정은 그대로이니 아무것도 하지 않는다.
             _log.warning("account.delete_not_committed", user_id=user_id)
-            if tokens_ref:
-                await redis.delete(REVOKE_TOKENS_KEY.format(ref=tokens_ref))
             return
         await FinishAccountDeletionUseCase(
             SessionService(AuthTokenCache(redis, settings.auth), settings.auth),
@@ -93,12 +94,10 @@ async def finish_account_deletion_task(
         ).execute(user_id, avatar_key)
     finally:
         await redis.aclose()
-    if tokens_ref:
-        revoke_account_tokens_task.apply_async(args=[tokens_ref], queue="default")
 
 
 def _avatar_storage_or_none(settings: AppConfig, user_id: str) -> SweepableAvatarStorage | None:
-    # 사진 저장소를 만들지 못해도(잘못된 접속 정보) 토큰 표식·세션 폐기·외부 토큰 철회는 해야 한다.
+    # 사진 저장소를 만들지 못해도(잘못된 접속 정보) 토큰 표식·세션 폐기는 해야 한다.
     try:
         return make_avatar_storage(settings)
     except StorageUnavailableException:
@@ -106,37 +105,34 @@ def _avatar_storage_or_none(settings: AppConfig, user_id: str) -> SweepableAvata
         return None
 
 
-@celery_app.task(
-    name="worker.revoke_account_tokens", bind=True, max_retries=_REVOKE_RETRIES, ignore_result=True
-)
-async def revoke_account_tokens_task(self: Any, ref: str) -> None:
-    """토큰은 인자가 아니라 Redis 키(`revoke_tokens:{ref}`)로 받는다 — 브로커에 남지 않게."""
-    redis = Redis.from_url(get_settings().redis.auth_url, decode_responses=True)
-    key = REVOKE_TOKENS_KEY.format(ref=ref)
-    try:
-        raw = await redis.get(key)
-        if raw is None:
-            return  # 이미 끝났거나 TTL 이 지남
-        left: list[dict[str, str]] = []
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-            for item in json.loads(raw):
-                try:
-                    ok = await _revoke(client, item["provider"], item["token"])
-                except httpx.HTTPError:
-                    ok = False
-                if not ok:
-                    left.append(item)
-        if not left:
-            await redis.delete(key)
-            return
-        if self.request.retries < _REVOKE_RETRIES:
-            await redis.set(key, json.dumps(left), keepttl=True)
-            raise self.retry(countdown=60 * (self.request.retries + 1))
-        await redis.delete(key)
-        # 끝까지 실패 — 토큰 값은 남기지 않고 종류만 기록한다.
-        _log.warning("account.revoke_gave_up", providers=[i["provider"] for i in left])
-    finally:
-        await redis.aclose()
+async def drain_revocations(
+    factory: async_sessionmaker[AsyncSession], client: httpx.AsyncClient, now: datetime
+) -> None:
+    async def send(row: TokenRevocationModel) -> bool:
+        try:
+            ok = await _revoke(client, row.provider, row.token)
+        except httpx.HTTPError as e:
+            # 예외 메시지·traceback 은 남기지 않는다 — 토큰이 섞일 수 있다.
+            _log.warning(
+                "account.revoke_failed", provider=row.provider, error_type=type(e).__name__
+            )
+            return False
+        if not ok:
+            _log.warning("account.revoke_failed", provider=row.provider)
+        return ok
+
+    async with factory.begin() as session:
+        repo = TokenRevocationRepository(session)
+        await repo.drop_reconnected()
+        due = await repo.find_due(now, BATCH)
+    for row in due:
+        await run_one(factory, TokenRevocationRepository, row.id, now, send)
+
+
+@celery_app.task(name="worker.revoke_account_tokens")
+async def revoke_account_tokens_task() -> None:
+    async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+        await drain_revocations(get_worker_session_factory(), client, datetime.now(UTC))
 
 
 @celery_app.task(name="worker.purge_deleted_accounts")

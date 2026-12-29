@@ -30,7 +30,7 @@ import pytest
 
 import app.worker.tasks.generate_summary as generate_summary_module
 from app.retrospective.domain.models.retro_summary import RetroSummary
-from app.retrospective.domain.models.value_objects import SummaryStatus, SummaryType
+from app.retrospective.domain.models.value_objects import SummaryContent, SummaryStatus, SummaryType
 from app.shared.domain.exceptions.external import (
     AIEmptyResponseException,
     AIQuotaExceededException,
@@ -301,3 +301,72 @@ async def test_non_retryable_ai_failure_marks_failed_without_retry(monkeypatch, 
         await generate_summary_module.generate_summary_task.run("summ_1", "usr_1")
     assert retried == [], "재시도해도 같은 결과인 실패를 재시도하면 쿼터만 낭비한다"
     assert summary.status == SummaryStatus.FAILED
+
+
+async def test_retry_run_is_not_blocked_by_its_own_in_progress_status(monkeypatch) -> None:
+    """재시도로 온 실행은 직전 시도가 남긴 IN_PROGRESS 를 통과해 실제로 다시 만든다."""
+    summary = _pending_summary()
+    made: list[str] = []
+
+    class _Gemini:
+        def __init__(self, ai_settings) -> None:
+            pass
+
+        async def generate(self, prompt):
+            made.append(prompt)
+            if len(made) == 1:
+                raise AIServiceUnavailableException("gemini 503")
+            return SummaryContent.from_text("요약")
+
+    def fake_retry(*, exc=None, countdown=None, **kwargs):
+        raise generate_summary_module.Retry(exc=exc)
+
+    mod = generate_summary_module
+    monkeypatch.setattr(mod, "get_worker_session_factory", lambda: _FakeFactory())
+    monkeypatch.setattr(mod, "RetroSummaryRepository", lambda s: _FakeSummaryRepo(summary))
+    monkeypatch.setattr(mod, "UserSettingsRepository", lambda s: _FakeUserSettingsRepo())
+    monkeypatch.setattr(mod, "get_strategy", lambda t: _FakeStrategy())
+    monkeypatch.setattr(mod, "GeminiSummaryClient", _Gemini)
+    monkeypatch.setattr(mod.Redis, "from_url", lambda *a, **kw: _FakeRedis())
+    task = mod.generate_summary_task
+    monkeypatch.setattr(task, "retry", fake_retry)
+
+    with pytest.raises(mod.Retry):
+        await task.run("summ_1", "usr_1", False)
+    assert summary.status == SummaryStatus.IN_PROGRESS
+
+    # 같은 때 온 다른 실행(재시도 아님)은 중복이라 그대로 막는다.
+    await task.run("summ_1", "usr_1", False)
+    assert len(made) == 1
+
+    task.push_request(retries=1)
+    try:
+        await task.run("summ_1", "usr_1", False)
+        assert summary.status == SummaryStatus.COMPLETED and len(made) == 2
+        await task.run("summ_1", "usr_1", False)  # 이미 끝난 요약은 다시 만들지 않는다
+        assert len(made) == 2
+    finally:
+        task.pop_request()
+
+
+async def test_overlapping_run_failure_does_not_overwrite_a_completed_summary(monkeypatch) -> None:
+    summary = _pending_summary()
+
+    class _Gemini:
+        def __init__(self, ai_settings) -> None:
+            pass
+
+        async def generate(self, prompt):
+            summary.complete(SummaryContent.from_text("다른 실행이 완성"))
+            raise AIRequestRejectedException("bad request")
+
+    mod = generate_summary_module
+    monkeypatch.setattr(mod, "get_worker_session_factory", lambda: _FakeFactory())
+    monkeypatch.setattr(mod, "RetroSummaryRepository", lambda s: _FakeSummaryRepo(summary))
+    monkeypatch.setattr(mod, "UserSettingsRepository", lambda s: _FakeUserSettingsRepo())
+    monkeypatch.setattr(mod, "get_strategy", lambda t: _FakeStrategy())
+    monkeypatch.setattr(mod, "GeminiSummaryClient", _Gemini)
+    monkeypatch.setattr(mod.Redis, "from_url", lambda *a, **kw: _FakeRedis())
+    with pytest.raises(AIRequestRejectedException):
+        await mod.generate_summary_task.run("summ_1", "usr_1", True)
+    assert summary.status == SummaryStatus.COMPLETED

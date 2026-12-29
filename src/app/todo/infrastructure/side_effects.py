@@ -15,13 +15,6 @@ def enqueue_push(user_id: str, todo_id: str) -> None:
     push_calendar_event_task.apply_async(args=[user_id, todo_id], queue="calendar")
 
 
-def enqueue_delete(user_id: str, google_event_id: str) -> None:
-    """best-effort Google 이벤트 삭제 task enqueue (전체 todo 삭제 시)."""
-    from app.worker.tasks.push_calendars import delete_calendar_event_task
-
-    delete_calendar_event_task.apply_async(args=[user_id, google_event_id], queue="calendar")
-
-
 async def after_update(
     queue_repo: IEmbeddingQueueRepository,
     user_id: str,

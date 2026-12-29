@@ -167,7 +167,7 @@ class FakeApi:
         self.created += 1
         return "gnew"
 
-    async def find_event_id_by_archive_todo_id(self, access_token, archive_todo_id):
+    async def find_event_id_by_archive_todo_id(self, access_token, archive_todo_id, deleting):
         return None
 
 

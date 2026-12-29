@@ -37,6 +37,7 @@ from app.auth.application.use_cases.send_email_verification import SendEmailVeri
 from app.auth.application.use_cases.verify_email_code import VerifyEmailCodeUseCase
 from app.auth.domain.models.value_objects import OAuthProvider
 from app.auth.domain.repositories.repository import IOAuthConnectionRepository
+from app.auth.domain.repositories.token_revocation import ITokenRevocationRepository
 from app.auth.infrastructure.cache.auth_token import AuthTokenCache
 from app.auth.infrastructure.cache.email_verification import EmailVerificationCache
 from app.auth.infrastructure.cache.login_attempt import LoginAttemptCache
@@ -243,6 +244,7 @@ from app.todo.application.use_cases.manage_tags import (
 from app.todo.application.use_cases.remove_calendar_link import RemoveCalendarLinkUseCase
 from app.todo.application.use_cases.search_tags import SearchTagsUseCase
 from app.todo.application.use_cases.update_todo import UpdateTodoUseCase
+from app.todo.domain.repositories.calendar_delete_outbox import ICalendarDeleteOutboxRepository
 from app.todo.domain.repositories.repository import ITodoRepository, IUserTagRepository
 from app.todo.infrastructure.persistence.repositories.todo_repo import TodoRepository
 from app.todo.infrastructure.persistence.repositories.user_tag_repo import UserTagRepository
@@ -318,9 +320,8 @@ class AppProvider(Provider):
         return make_avatar_storage(config)
 
     @provide
-    def account_deletion_dispatcher(self, config: AppConfig) -> AccountDeletionDispatcher:
-        redis = Redis.from_url(config.redis.auth_url, decode_responses=True)
-        return CeleryAccountDeletionDispatcher(redis)
+    def account_deletion_dispatcher(self) -> AccountDeletionDispatcher:
+        return CeleryAccountDeletionDispatcher()
 
     @provide
     def deleted_account_marker(self, config: AppConfig) -> DeletedAccountMarker:
@@ -715,8 +716,9 @@ class RequestProvider(Provider):
         oauth_repo: IOAuthConnectionRepository,
         calendar_repo: IGoogleCalendarConnectionRepository,
         chat_repo: IChatRepository,
+        revocations: ITokenRevocationRepository,
     ) -> DeleteAccountUseCase:
-        return DeleteAccountUseCase(user_repo, oauth_repo, calendar_repo, chat_repo)
+        return DeleteAccountUseCase(user_repo, oauth_repo, calendar_repo, chat_repo, revocations)
 
     @provide
     def initiate_oauth_use_case(
@@ -1194,6 +1196,7 @@ class RequestProvider(Provider):
         todo_repo: ITodoRepository,
         settings_repo: IUserSettingsRepository,
         notifier: Notifier,
+        calendar_deletes: ICalendarDeleteOutboxRepository,
     ) -> SyncCalendarEventsUseCase:
         return SyncCalendarEventsUseCase(
             connection_repo,
@@ -1203,6 +1206,7 @@ class RequestProvider(Provider):
             todo_repo,
             settings_repo,
             NotifierTrashNotice(notifier, settings_repo),
+            calendar_deletes,
         )
 
     @provide

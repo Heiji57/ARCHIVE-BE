@@ -38,7 +38,7 @@ _TASK_ROUTES = {
     "worker.sync_user_calendar": {"queue": "calendar"},
     # ARCHIVE → Google push — calendar 큐에서 격리 처리(즉시 단건 + 삭제 cleanup).
     "worker.push_calendar_event": {"queue": "calendar"},
-    "worker.delete_calendar_event": {"queue": "calendar"},
+    "worker.drain_calendar_deletes": {"queue": "calendar"},
     # 예약 알림·주간 이메일 — 시각에 민감하고 가벼워 default 큐(요약 dispatcher 와 같은 줄)
     "worker.dispatch_due_reminders": {"queue": "default"},
     "worker.dispatch_day_end_reminders": {"queue": "default"},
@@ -85,6 +85,17 @@ def create_celery_app() -> Celery:
             "sync-calendars-periodic": {
                 "task": "worker.sync_all_calendars",
                 "schedule": timedelta(minutes=_CALENDAR_SYNC_INTERVAL_MINUTES),
+            },
+            # outbox 비우기 — 커밋된 Google 일정 삭제·외부 토큰 철회. 밀린 tick 은 버린다.
+            "drain-calendar-deletes-every-minute": {
+                "task": "worker.drain_calendar_deletes",
+                "schedule": crontab(),
+                "options": {"expires": 55},
+            },
+            "revoke-account-tokens-every-minute": {
+                "task": "worker.revoke_account_tokens",
+                "schedule": crontab(),
+                "options": {"expires": 55},
             },
             # embedding_queue 드레이너 — 5분마다 stale 항목 처리.
             "embed-stale-periodic": {
@@ -144,6 +155,7 @@ def create_celery_app() -> Celery:
             "app.worker.tasks.dispatch_summaries_for_tz",
             "app.worker.tasks.sync_calendars",
             "app.worker.tasks.push_calendars",
+            "app.worker.tasks.calendar_deletes",
             "app.worker.tasks.embed_stale",
             "app.worker.tasks.generate_digest",
             "app.worker.tasks.reminders",

@@ -367,7 +367,7 @@ async def delete_account(
 ) -> Response:
     """계정 삭제(soft delete). 10분 안에 로그인했어야 한다(아니면 403 AUTH_REAUTH_REQUIRED)."""
     deleted = await use_case.execute(current_user, body.confirm)
-    # 세션 폐기·토큰 표식·사진 파일·외부 토큰 철회는 작업이 deleted_at 커밋을 확인한 뒤에 —
+    # 세션 폐기·토큰 표식·사진 파일은 작업이 deleted_at 커밋을 확인한 뒤에 —
     # BackgroundTasks 는 이 스택에서 요청 커밋보다 먼저 돌 수 있다.
     background_tasks.add_task(dispatcher.dispatch, deleted)
     out = Response(status_code=status.HTTP_204_NO_CONTENT)

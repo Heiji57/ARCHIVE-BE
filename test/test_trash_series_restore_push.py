@@ -18,6 +18,9 @@ from app.calendars.infrastructure.persistence.repositories.calendar_repo import 
 from app.google_calendar.application.services.calendar_push_service import PushOutcome
 from app.todo.application.use_cases.delete_todo import DeleteTodoUseCase
 from app.todo.application.use_cases.trash import TodoTrashUseCase
+from app.todo.infrastructure.persistence.repositories.calendar_delete_outbox_repo import (
+    CalendarDeleteOutboxRepository,
+)
 from app.todo.infrastructure.persistence.repositories.todo_repo import TodoRepository
 from app.topic.infrastructure.persistence.repositories.chunk_repo import TodoEmbeddingRepository
 from app.worker.tasks import push_calendars
@@ -39,11 +42,6 @@ class _Settings:
 class _Redis:
     async def publish(self, *a):
         pass
-
-
-class _Api:
-    async def delete_event(self, *a):
-        raise AssertionError("orphan cleanup must not run")
 
 
 @pytest.fixture
@@ -84,9 +82,6 @@ def enqueued(monkeypatch):
     calls: list[tuple[str, tuple]] = []
     monkeypatch.setattr(
         push_calendars.push_calendar_event_task, "delay", lambda *a: calls.append(("push", a))
-    )
-    monkeypatch.setattr(
-        push_calendars.delete_calendar_event_task, "delay", lambda *a: calls.append(("delete", a))
     )
     return calls
 
@@ -135,9 +130,7 @@ async def _claim_and_finalize(f, todo_id: str, outcome_gid: str, newly_created: 
     assert claimed is not None
     await push_calendars._finalize(
         f,
-        _Api(),  # type: ignore[arg-type]
         _Redis(),  # type: ignore[arg-type]
-        "token",
         _U,
         claimed,
         "att_sp",
@@ -151,7 +144,11 @@ async def test_restored_series_reapplies_moved_and_cancelled_occurrences(factory
         await DeleteTodoUseCase(TodoRepository(s)).execute("todo_sp_base", _U, "all")
     async with factory.begin() as s:
         trash = TodoTrashUseCase(
-            TodoRepository(s), _Settings(), CalendarRepository(s), TodoEmbeddingRepository(s)
+            TodoRepository(s),
+            _Settings(),
+            CalendarRepository(s),
+            TodoEmbeddingRepository(s),
+            CalendarDeleteOutboxRepository(s),
         )
         restored = await trash.restore(_U, "todo_sp_base")
         assert restored is not None and restored.push
@@ -165,10 +162,11 @@ async def test_restored_series_reapplies_moved_and_cancelled_occurrences(factory
     assert moved.master_google_event_id == "gcal_new" and moved.google_event_id is None
     assert moved.calendar_push_status == "pending" and moved.push_intent == "push"
     assert cancel.master_google_event_id == "gcal_new" and cancel.calendar_push_status is None
-    assert sorted(enqueued) == [
-        ("delete", (_U, "gcal_new_20261119T000000Z")),
-        ("push", (_U, "todo_sp_moved")),
-    ]
+    # 취소한 회차의 삭제는 다시 잇기와 같은 트랜잭션에서 outbox 에
+    async with factory.begin() as s:
+        deleting = await CalendarDeleteOutboxRepository(s).pending_event_ids(_U)
+    assert deleting == {"gcal_new_20261119T000000Z"}
+    assert enqueued == [("push", (_U, "todo_sp_moved"))]
 
 
 async def test_base_update_with_same_gid_leaves_exceptions_alone(factory, enqueued):

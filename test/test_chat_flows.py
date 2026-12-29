@@ -36,6 +36,7 @@ from app.ai.domain.exceptions.exceptions import (
 from app.ai.domain.models.agent import ModelTurn, ToolCall
 from app.ai.infrastructure.container.providers import AiProvider
 from app.auth.application.use_cases.delete_account import DeleteAccountUseCase
+from app.auth.infrastructure.container.providers import AuthProvider
 from app.calendars.infrastructure.container.providers import CalendarsProvider
 from app.chat.application.dtos.message import Changed, Identity, Interaction, OutMessage
 from app.chat.application.ports import (
@@ -73,6 +74,7 @@ from app.shared.infrastructure.container.providers import (
 )
 from app.todo.application.use_cases.delete_todo import DeleteTodoUseCase
 from app.todo.domain.repositories.repository import ITodoRepository
+from app.todo.infrastructure.container.providers import TodoProvider
 from app.worker.tasks import chat as chat_tasks
 from app.worker.tasks import run_ai_turn
 
@@ -354,7 +356,9 @@ async def world(monkeypatch):
     fakes = Fakes()
     container = make_async_container(
         AppProvider(), RequestProvider(), CalendarsProvider(), AiProvider(), DataProvider(),
-        ChatProvider(), fakes,
+        ChatProvider(),
+        TodoProvider(),
+        AuthProvider(), fakes,
     )  # fmt: skip
     monkeypatch.setattr(run_ai_turn, "_container", container)
     yield World(container, fakes)
@@ -893,7 +897,9 @@ async def test_interactions_endpoint_signature_ping_and_publish_after_commit(wor
     )
     container = make_async_container(
         AppProvider(), RequestProvider(), CalendarsProvider(), AiProvider(), DataProvider(),
-        ChatProvider(), HttpSessionProvider(), world.fakes,
+        ChatProvider(),
+        TodoProvider(),
+        AuthProvider(), HttpSessionProvider(), world.fakes,
     )  # fmt: skip
     api = FastAPI()
     setup_dishka(container, app=api)

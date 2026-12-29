@@ -22,9 +22,10 @@ from app.todo.application.use_cases.get_todos_filtered import GetTodosFilteredUs
 from app.todo.application.use_cases.trash import TodoTrashUseCase
 from app.todo.domain.models.todo import Todo
 from app.todo.domain.models.value_objects import TaskStatus
+from app.todo.domain.repositories.calendar_delete_outbox import ICalendarDeleteOutboxRepository
 from app.todo.domain.repositories.repository import ITodoRepository
 from app.todo.domain.utils.recurrence import is_virtual_id, make_virtual, parse_virtual_id
-from app.todo.infrastructure.side_effects import after_update, enqueue_delete, enqueue_push
+from app.todo.infrastructure.side_effects import after_update, enqueue_push
 from app.topic.domain.repositories.repository import (
     IEmbeddingQueueRepository,
     ITodoEmbeddingRepository,
@@ -96,6 +97,7 @@ class TodoAdapter:
         todo_emb_repo: ITodoEmbeddingRepository,
         trash_uc: TodoTrashUseCase,
         observer: TodoChangeObserver,
+        calendar_deletes: ICalendarDeleteOutboxRepository,
     ) -> None:
         self._repo = todo_repo
         self._batch = batch_uc
@@ -105,6 +107,7 @@ class TodoAdapter:
         self._emb = todo_emb_repo
         self._trash = trash_uc
         self._observer = observer
+        self._calendar_deletes = calendar_deletes
 
     async def list_on(self, user_id: str, date_key: str) -> list[TodoSnapshot]:
         todos = await GetTodosByDateUseCase(self._repo).execute(
@@ -221,7 +224,9 @@ class TodoAdapter:
         """DELETE /todos/{id}(이번 회차)와 같은 후속 작업(Google 일정 정리, 임베딩 삭제)까지."""
         outcome = await self._delete.execute(todo_id=todo_id, user_id=user_id)
         if outcome.delete_google_event_id:
-            enqueue_delete(user_id, outcome.delete_google_event_id)
+            await self._calendar_deletes.add(user_id, outcome.delete_google_event_id)
+        if outcome.delete_event_of_todo_id:
+            await self._calendar_deletes.add_by_todo(user_id, outcome.delete_event_of_todo_id)
         if outcome.push_todo_id:
             enqueue_push(user_id, outcome.push_todo_id)
         await self._emb.delete_by_todo(todo_id)

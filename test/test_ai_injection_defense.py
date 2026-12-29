@@ -1003,7 +1003,7 @@ async def test_invite_turned_into_series_keeps_origin_on_every_occurrence(factor
         todos = await GetTodosByRangeUseCase(repo).execute(
             GetTodosByRangeQuery(user_id=_U, from_date="2026-12-13", to_date="2026-12-14"))
         assert todos and {to_snapshot(t).origin for t in todos} == {"google_invite"}
-        adapter = TodoAdapter(repo, None, None, None, None, None, None, None)  # type: ignore[arg-type]
+        adapter = TodoAdapter(repo, *[None] * 8)  # type: ignore[arg-type]
         assert (await adapter.get(_U, "todo_ser::2026-12-14")).origin == "google_invite"
     async with factory.begin() as s:
         out = await UpdateTodoUseCase(TodoRepository(s)).execute(

@@ -10,15 +10,22 @@
 - 매주 주 시작 요일(현지, `user_settings.week_start` — 월 또는 일): weekly 트리거
   주 시작 요일을 바꾼 직후 주는 `adjust_week_after_start_change` 로 6일/8일(빈 날이 있으면
   최대 13일) 보정한다.
+
+실행일(`last_summary_date_local`)과 PENDING 행을 먼저 커밋한 뒤 작업을 보내므로, 보내지 못하거나
+작업이 사라지면 그 회차가 빠진다. PENDING 행이 곧 '보내야 할 것' 이라, 매시간 오래된 PENDING 을
+다시 보낸다. 만들던 워커가 죽어 IN_PROGRESS 에 멈춘 것도 PENDING 으로 되돌려 함께 보낸다.
 """
 import hashlib
 import os
 from datetime import UTC, date, datetime, timedelta
+from itertools import groupby
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import structlog
 from celery import chain as celery_chain
+from kombu.exceptions import OperationalError as BrokerError
 from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.retrospective.domain.models.retro_summary import RetroSummary
 from app.retrospective.domain.models.value_objects import SummaryStatus, SummaryType
@@ -40,6 +47,14 @@ SUMMARY_JITTER_SECONDS = int(os.getenv("SUMMARY_JITTER_SECONDS", "1800"))
 
 # 트리거 현지 시간대 — 01:00 ~ 01:59 사이의 사용자만 dispatch
 TRIGGER_HOUR = 1
+
+# 이보다 오래 PENDING·IN_PROGRESS 면 작업이 사라진 것으로 본다. 지터(최대 30분)와 연간 묶음
+# (최대 65개)이 순서를 기다리는 시간보다 길게 — 겹쳐 보내도 먼저 끝난 쪽이 있으면 워커가 건너뛴다.
+STALE_PENDING_AFTER = timedelta(hours=3)
+# 이보다 오래된 것은 포기한다(사용자가 다시 요청하면 된다).
+STALE_PENDING_UNTIL = timedelta(hours=24)
+# 다음 정각에 또 보내기 전에 만료시킨다 — 워커가 멈춰 있는 동안 같은 요약이 매시간 쌓이지 않게.
+RESEND_EXPIRES_SECONDS = 3500
 
 
 def _user_jitter_seconds(user_id: str) -> int:
@@ -277,6 +292,34 @@ def _month_end(month_start: date) -> date:
     )
 
 
+async def _resend_stale_pending(
+    factory: async_sessionmaker[AsyncSession], now: datetime
+) -> None:
+    from app.worker.tasks.generate_summary import generate_summary_task
+
+    async with factory.begin() as session:
+        summary_repo = RetroSummaryRepository(session)
+        window = (now - STALE_PENDING_UNTIL, now - STALE_PENDING_AFTER)
+        await summary_repo.reset_stale_in_progress(*window)
+        stale = await summary_repo.find_stale_pending(*window)
+    for user_id, group in groupby(stale, key=lambda s: s.user_id):
+        summaries = list(group)
+        try:
+            # 처음 보낼 때와 같이 순서대로, 알림은 마지막(가장 긴 기간) 하나만.
+            celery_chain(
+                *(
+                    generate_summary_task.si(
+                        s.id, user_id, send_notification=s is summaries[-1]
+                    ).set(queue="ai_tasks", priority=2, expires=RESEND_EXPIRES_SECONDS)
+                    for s in summaries
+                )
+            ).apply_async()
+        except BrokerError:
+            _log.warning("dispatch_summaries.resend_failed", user_id=user_id, exc_info=True)
+            continue
+        _log.warning("dispatch_summaries.resent_stale", user_id=user_id, count=len(summaries))
+
+
 @celery_app.task(name="worker.dispatch_summaries_for_tz")
 async def dispatch_summaries_for_tz_task() -> None:
     """매시간 정각 발사. 현지 1am 사용자 전원 fan-out."""
@@ -342,16 +385,22 @@ async def dispatch_summaries_for_tz_task() -> None:
 
         countdown = _user_jitter_seconds(user_id)
 
-        async with factory.begin() as session:
-            summary_repo = RetroSummaryRepository(session)
-            chain_tasks = await _build_chain_for_user(
-                summary_repo, user_id, schedule_type, local_today, week_start
-            )
-            # last_summary_date_local 갱신 (DST 중복 방지)
-            settings_model = await session.get(UserSettingsModel, user_id)
-            if settings_model is not None:
-                settings_model.last_summary_date_local = local_today
-                settings_model.updated_at = now_utc
+        try:
+            async with factory.begin() as session:
+                summary_repo = RetroSummaryRepository(session)
+                chain_tasks = await _build_chain_for_user(
+                    summary_repo, user_id, schedule_type, local_today, week_start
+                )
+                # last_summary_date_local 갱신 (DST 중복 방지)
+                settings_model = await session.get(UserSettingsModel, user_id)
+                if settings_model is not None:
+                    settings_model.last_summary_date_local = local_today
+                    settings_model.updated_at = now_utc
 
-        if chain_tasks:
-            celery_chain(*chain_tasks).apply_async(countdown=countdown)
+            if chain_tasks:
+                celery_chain(*chain_tasks).apply_async(countdown=countdown)
+        except Exception:
+            # 사용자별 격리 경계 — 한 사용자의 실패가 뒤 사용자의 요약을 막지 않게.
+            _log.exception("dispatch_summaries.user_failed", user_id=user_id)
+
+    await _resend_stale_pending(factory, now_utc)

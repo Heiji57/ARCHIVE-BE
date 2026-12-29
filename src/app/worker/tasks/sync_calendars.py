@@ -43,6 +43,9 @@ from app.settings.infrastructure.persistence.repositories.user_settings_repo imp
     UserSettingsRepository,
 )
 from app.shared.infrastructure.config.settings import get_settings
+from app.todo.infrastructure.persistence.repositories.calendar_delete_outbox_repo import (
+    CalendarDeleteOutboxRepository,
+)
 from app.todo.infrastructure.persistence.repositories.todo_repo import TodoRepository
 from app.user.infrastructure.persistence.repositories.user_repo import UserRepository
 from app.worker.celery_app import celery_app
@@ -122,6 +125,7 @@ async def sync_user_calendar_task(
                     ),
                     UserSettingsRepository(session),
                 ),
+                calendar_deletes=CalendarDeleteOutboxRepository(session),
             )
             conn = await use_case.execute(user_id, force=True)
         if conn is None and expect_connection:

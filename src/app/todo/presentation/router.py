@@ -41,8 +41,8 @@ from app.todo.application.use_cases.search_tags import SearchTagsUseCase
 from app.todo.application.use_cases.update_todo import UpdateTodoUseCase
 from app.todo.domain.exceptions.exceptions import TodoQueryConflictException
 from app.todo.domain.models.todo import Todo
+from app.todo.domain.repositories.calendar_delete_outbox import ICalendarDeleteOutboxRepository
 from app.todo.infrastructure.side_effects import after_update as _after_update
-from app.todo.infrastructure.side_effects import enqueue_delete as _enqueue_delete
 from app.todo.infrastructure.side_effects import enqueue_push as _enqueue_push
 from app.todo.presentation.requests.requests import (
     ReorderTagsRequest,
@@ -424,6 +424,7 @@ async def batch_update_todos(
 async def delete_todo(
     todo_id: str,
     use_case: FromDishka[DeleteTodoUseCase],
+    calendar_deletes: FromDishka[ICalendarDeleteOutboxRepository],
     todo_emb_repo: FromDishka[ITodoEmbeddingRepository],
     current_user: UserContext = Depends(get_current_user),
     recurrence_scope: str = Query(default="this", alias="recurrenceScope"),
@@ -432,7 +433,9 @@ async def delete_todo(
         todo_id=todo_id, user_id=current_user.id, recurrence_scope=recurrence_scope
     )
     if outcome.delete_google_event_id:
-        _enqueue_delete(current_user.id, outcome.delete_google_event_id)
+        await calendar_deletes.add(current_user.id, outcome.delete_google_event_id)
+    if outcome.delete_event_of_todo_id:
+        await calendar_deletes.add_by_todo(current_user.id, outcome.delete_event_of_todo_id)
     if outcome.push_todo_id:
         _enqueue_push(current_user.id, outcome.push_todo_id)
     await todo_emb_repo.delete_by_todo(todo_id)
