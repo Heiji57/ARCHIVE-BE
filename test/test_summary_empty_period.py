@@ -1,12 +1,14 @@
-"""소스(회고·할일·하위 요약)가 없는 기간은 AI 를 호출하지 않는다.
+"""소스(회고·할일)가 없는 기간은 AI 를 호출하지 않는다.
 
 자동 요약은 활동 없는 사용자에게도 매 주기 돌기 때문에, 빈 기간마다 Gemini 를 부르던
 비용이 "사용자 수 × 주기" 로 쌓였다. 빈 기간 요약은 안내 문구로 완료하고(`is_empty`),
-상위 요약은 그 안내 문구를 입력으로 쓰지 않는다.
+월간·연간은 하위 요약을 읽지 않는다.
 """
 import json
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
+
+import pytest
 
 import app.retrospective.infrastructure.ai.strategies as strategies_module
 import app.worker.tasks.generate_summary as generate_summary_module
@@ -55,9 +57,13 @@ def _entry(date_key: str, content: str) -> SimpleNamespace:
     )
 
 
-def _patch_repos(monkeypatch, *, entries=(), todos=(), summaries=None, completed_weeklies=()):
-    summaries = summaries or {}
+def _todo(date_key: str, title: str, status: TaskStatus = TaskStatus.DONE) -> SimpleNamespace:
+    return SimpleNamespace(
+        date_key=date_key, title=title, status=status, description="", completed_at=None
+    )
 
+
+def _patch_repos(monkeypatch, *, entries=(), todos=()):
     class _EntryRepo:
         def __init__(self, session) -> None:
             pass
@@ -70,17 +76,20 @@ def _patch_repos(monkeypatch, *, entries=(), todos=(), summaries=None, completed
             pass
 
         async def find_by_date_range(self, user_id, start, end):
-            return list(todos)
+            return [t for t in todos if start <= t.date_key <= end]
 
-    class _SummaryRepo:
+        async def find_occurrences_by_date_range(self, user_id, start, end):
+            return []
+
+        async def find_masters_overlapping(self, user_id, start, end):
+            return []
+
+    class _TemplateRepo:
         def __init__(self, session) -> None:
             pass
 
-        async def find_by_period(self, user_id, summary_type, start):
-            return summaries.get((summary_type, start))
-
-        async def find_completed_in_range(self, user_id, summary_type, start, end):
-            return list(completed_weeklies)
+        async def find_by_user(self, user_id):
+            return []
 
     async def calendar(session, summary):
         return [
@@ -89,24 +98,15 @@ def _patch_repos(monkeypatch, *, entries=(), todos=(), summaries=None, completed
 
     monkeypatch.setattr(strategies_module, "JournalEntryRepository", _EntryRepo)
     monkeypatch.setattr(strategies_module, "TodoRepository", _TodoRepo)
-    monkeypatch.setattr(strategies_module, "RetroSummaryRepository", _SummaryRepo)
+    monkeypatch.setattr(strategies_module, "RetroTemplateRepository", _TemplateRepo)
     monkeypatch.setattr(strategies_module, "_fetch_calendar_inputs", calendar)
-
-    class _NoSettings:
-        def __init__(self, session) -> None:
-            pass
-
-        async def find_by_user_id(self, user_id):
-            return None  # 기본 주 시작(월)
-
-    monkeypatch.setattr(strategies_module, "UserSettingsRepository", _NoSettings)
 
 
 # ── 전략 ─────────────────────────────────────────────────────────
 
 
 async def test_weekly_with_only_calendar_events_is_empty(monkeypatch) -> None:
-    not_started = SimpleNamespace(status=TaskStatus.NOT_START)
+    not_started = _todo("2026-08-25", "아직", TaskStatus.NOT_START)
     _patch_repos(monkeypatch, todos=[not_started])
     week = _summary(SummaryType.WEEKLY, date(2026, 8, 24), date(2026, 8, 30))
     prompt = await strategies_module.EntriesAndTodosStrategy().build_prompt(None, week, "", "ko")
@@ -120,60 +120,26 @@ async def test_weekly_with_an_entry_builds_prompt(monkeypatch) -> None:
     assert prompt is not None and "배포 자동화 회고" in prompt
 
 
-async def test_monthly_ignores_empty_weekly_summaries(monkeypatch) -> None:
-    month = _summary(SummaryType.MONTHLY, date(2026, 8, 1), date(2026, 8, 31))
-    weeks = strategies_module.weeks_owned_by_month(2026, 8)
-    empty_weeklies = {
-        (SummaryType.WEEKLY, w_start): _summary(
-            SummaryType.WEEKLY, w_start, w_end,
-            status=SummaryStatus.COMPLETED, content=_EMPTY_TEXT, is_empty=True,
-        )
-        for w_start, w_end in weeks
-    }
-    _patch_repos(monkeypatch, summaries=empty_weeklies)
-    prompt = await strategies_module.MonthlyHybridStrategy().build_prompt(None, month, "", "ko")
-    assert prompt is None
-
-
-async def test_monthly_uses_backdated_entry_behind_empty_weekly(monkeypatch) -> None:
-    """빈 주간 요약 뒤에 과거 날짜로 쓴 회고는 원문으로 들어가야 한다 — 안내 문구가 아니라."""
-    month = _summary(SummaryType.MONTHLY, date(2026, 8, 1), date(2026, 8, 31))
-    w_start, w_end = strategies_module.weeks_owned_by_month(2026, 8)[0]
-    empty_weekly = _summary(
-        SummaryType.WEEKLY, w_start, w_end,
-        status=SummaryStatus.COMPLETED, content=_EMPTY_TEXT, is_empty=True,
-    )
+@pytest.mark.parametrize(
+    ("summary_type", "start", "end"),
+    [
+        (SummaryType.MONTHLY, date(2026, 8, 1), date(2026, 8, 31)),
+        (SummaryType.ANNUAL, date(2026, 1, 1), date(2026, 12, 31)),
+    ],
+)
+async def test_period_with_nothing_but_calendar_blank_retro_and_unstarted_todo_is_empty(
+    monkeypatch, summary_type, start, end
+) -> None:
     _patch_repos(
         monkeypatch,
-        entries=[_entry(w_start.isoformat(), "뒤늦게 쓴 회고")],
-        summaries={(SummaryType.WEEKLY, w_start): empty_weekly},
+        entries=[_entry("2026-08-25", " \n ")],
+        todos=[_todo("2026-08-26", "아직", TaskStatus.NOT_START)],
     )
-    prompt = await strategies_module.MonthlyHybridStrategy().build_prompt(None, month, "", "ko")
-    assert prompt is not None
-    assert "뒤늦게 쓴 회고" in prompt
-    assert _EMPTY_TEXT not in prompt
+    summary = _summary(summary_type, start, end)
 
+    strategy = strategies_module.get_strategy(summary_type)
 
-async def test_annual_with_only_empty_children_is_empty(monkeypatch) -> None:
-    year = _summary(SummaryType.ANNUAL, date(2026, 1, 1), date(2026, 12, 31))
-    empty_monthly = {
-        (SummaryType.MONTHLY, m_start): _summary(
-            SummaryType.MONTHLY, m_start, m_end,
-            status=SummaryStatus.COMPLETED, content=_EMPTY_TEXT, is_empty=True,
-        )
-        for m_start, m_end in strategies_module.get_months_in_year(2026)
-    }
-    _patch_repos(
-        monkeypatch,
-        summaries=empty_monthly,
-        completed_weeklies=[
-            _summary(
-                SummaryType.WEEKLY, date(2026, 3, 2), date(2026, 3, 8),
-                status=SummaryStatus.COMPLETED, content=_EMPTY_TEXT, is_empty=True,
-            )
-        ],
-    )
-    assert await strategies_module.AnnualHybridStrategy().build_prompt(None, year, "", "ko") is None
+    assert await strategy.build_prompt(None, summary, "", "ko") is None
 
 
 # ── 도메인 ───────────────────────────────────────────────────────
