@@ -11,6 +11,7 @@ import app.ai.infrastructure.persistence.models.conversation_model  # noqa: F401
 import app.ai.infrastructure.persistence.models.learning_model  # noqa: F401
 import app.ai.infrastructure.persistence.models.suggestion_model  # noqa: F401
 import app.auth.infrastructure.persistence.models.oauth_connection_model  # noqa: F401
+import app.auth.infrastructure.persistence.models.token_revocation_model  # noqa: F401
 import app.calendars.infrastructure.persistence.models.calendar_model  # noqa: F401
 import app.chat.infrastructure.persistence.models.chat_model  # noqa: F401
 import app.data.infrastructure.persistence.models.export_model  # noqa: F401
@@ -25,6 +26,7 @@ import app.retrospective.infrastructure.persistence.models.retro_summary_model  
 import app.retrospective.infrastructure.persistence.models.retro_template_model  # noqa: F401
 import app.retrospective.infrastructure.persistence.models.summary_template_model  # noqa: F401
 import app.settings.infrastructure.persistence.models.user_settings_model  # noqa: F401
+import app.todo.infrastructure.persistence.models.calendar_delete_outbox_model  # noqa: F401
 import app.todo.infrastructure.persistence.models.todo_model  # noqa: F401
 import app.todo.infrastructure.persistence.models.user_tag_model  # noqa: F401
 import app.topic.infrastructure.persistence.models.chunk_model  # noqa: F401

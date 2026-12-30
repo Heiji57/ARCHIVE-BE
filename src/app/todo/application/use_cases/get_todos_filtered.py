@@ -21,6 +21,7 @@ class GetTodosFilteredUseCase:
         return await self._todo_repo.find_filtered(
             query.user_id,
             overdue_before=overdue_before,
+            overdue_since=query.overdue_since,
             due_from=query.due_from,
             due_to=query.due_to,
             push_status=query.push_status,

@@ -167,7 +167,7 @@ class FakeApi:
         self.created += 1
         return "gnew"
 
-    async def find_event_id_by_archive_todo_id(self, access_token, archive_todo_id):
+    async def find_event_id_by_archive_todo_id(self, access_token, archive_todo_id, deleting):
         return None
 
 
@@ -183,6 +183,28 @@ async def test_all_day_exception_uses_instance_patch() -> None:
     assert api.patched == ["gmaster_20260914"]
     assert api.created == 0
     assert outcome.result_gid == "gmaster_20260914"
+
+
+async def test_exception_adopting_an_earlier_event_updates_it() -> None:
+    """회차 instance 가 없어 앞선 시도가 만든 일정을 이어 붙일 때도 지금 내용으로 고친다."""
+
+    class Api(FakeApi):
+        async def patch_instance(self, access_token, instance_id, ev):
+            return None
+
+        async def update_event(self, access_token, gid, ev):
+            self.patched.append(gid)
+            return gid
+
+        async def find_event_id_by_archive_todo_id(self, access_token, archive_todo_id, deleting):
+            return "gfound"
+
+    api = Api()
+    outcome = await CalendarPushService(api).push_one(  # type: ignore[arg-type]
+        "tok", _exception(master_google_event_id="gmaster")
+    )
+    assert api.patched == ["gfound"] and api.created == 0
+    assert outcome.result_gid == "gfound" and not outcome.newly_created
 
 
 async def test_timed_exception_uses_utc_instance_id() -> None:

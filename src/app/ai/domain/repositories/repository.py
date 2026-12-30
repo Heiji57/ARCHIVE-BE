@@ -13,6 +13,11 @@ class ISuggestionRepository(ABC):
     async def list_for_date(self, user_id: str, date_key: str) -> list[Suggestion]: ...
 
     @abstractmethod
+    async def list_resolved_since(self, user_id: str, from_date_key: str) -> list[Suggestion]:
+        """그날 이후의 적용·넘김 행 — 놓친 할 일·습관에서 뺄 것을 정하는 기록."""
+        ...
+
+    @abstractmethod
     async def find_by_id(
         self, suggestion_id: str, user_id: str, for_update: bool = False
     ) -> Suggestion | None:

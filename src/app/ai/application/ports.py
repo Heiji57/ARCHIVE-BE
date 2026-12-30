@@ -20,8 +20,15 @@ class TodoPort(Protocol):
         ...
 
     async def list_overdue(
-        self, user_id: str, tz: str, limit: int, today: str | None = None
-    ) -> list[TodoSnapshot]: ...
+        self,
+        user_id: str,
+        tz: str,
+        limit: int,
+        today: str | None = None,
+        since: str | None = None,
+    ) -> list[TodoSnapshot]:
+        """지난 마감의 끝내지 않은 일(오래된 순). since 면 마감(없으면 날짜)이 그날 이후인 것만."""
+        ...
 
     async def get(self, user_id: str, todo_id: str) -> TodoSnapshot | None:
         """가상 반복 회차 id 도 받는다."""
@@ -55,6 +62,7 @@ class TodoPort(Protocol):
         end_time: datetime | None,
         timezone: str | None,
         origin: str | None = None,
+        tags: list[str] | None = None,
     ) -> str:
         """POST /todos 규칙으로 만든다(기본 캘린더·Google 자동 보내기 설정 포함). 새 id."""
         ...

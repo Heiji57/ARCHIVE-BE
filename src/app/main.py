@@ -14,6 +14,7 @@ from redis.exceptions import RedisError
 from app.ai.infrastructure.container.providers import AiProvider
 from app.ai.presentation.router import router as ai_router
 from app.auth.domain.exceptions.exceptions import AvatarTooLargeException
+from app.auth.infrastructure.container.providers import AuthProvider
 from app.auth.presentation.router import AVATAR_REQUEST_MAX_BYTES
 from app.auth.presentation.router import router as auth_router
 from app.auth.presentation.router_v2 import router as auth_router_v2
@@ -61,6 +62,7 @@ from app.shared.infrastructure.logger.request_context import (
     RequestContextMiddleware,
 )
 from app.shared.infrastructure.logger.setup import configure_logging
+from app.todo.infrastructure.container.providers import TodoProvider
 from app.todo.presentation.router import router as todo_router
 from app.topic.presentation.router import router as topic_router
 
@@ -113,6 +115,8 @@ def create_app() -> FastAPI:
         AiProvider(),
         DataProvider(),
         ChatProvider(),
+        TodoProvider(),
+        AuthProvider(),
         HttpSessionProvider(),
     )
     setup_dishka(container, app=app)

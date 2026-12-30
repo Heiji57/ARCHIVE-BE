@@ -75,6 +75,9 @@ from app.todo.application.use_cases.manage_tags import (
 )
 from app.todo.application.use_cases.trash import TodoTrashUseCase
 from app.todo.application.use_cases.update_todo import UpdateTodoUseCase
+from app.todo.infrastructure.persistence.repositories.calendar_delete_outbox_repo import (
+    CalendarDeleteOutboxRepository,
+)
 from app.todo.infrastructure.persistence.repositories.todo_repo import TodoRepository
 from app.todo.infrastructure.persistence.repositories.user_tag_repo import UserTagRepository
 from app.topic.infrastructure.persistence.repositories.chunk_repo import (
@@ -165,8 +168,11 @@ class _World:
             todos, BatchUpdateTodosUseCase(todos, UpdateTodoUseCase(todos, cal)), _Queue(),
             CreateTodoUseCase(todos, settings, cal), DeleteTodoUseCase(todos),
             TodoEmbeddingRepository(s),
-            TodoTrashUseCase(todos, settings, cal, TodoEmbeddingRepository(s)),
+            TodoTrashUseCase(
+                todos, settings, cal, TodoEmbeddingRepository(s), CalendarDeleteOutboxRepository(s)
+            ),
             None,
+            CalendarDeleteOutboxRepository(s),
         )
         self.retros = RetroAdapter(
             entries, CreateEntryUseCase(entries, settings), DeleteEntryUseCase(entries), _Queue(),

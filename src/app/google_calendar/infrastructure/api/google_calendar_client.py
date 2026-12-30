@@ -10,6 +10,7 @@ lifespan 종료 시 `close()`.
 - refresh_token 이 무효(`invalid_grant`) 면 `CalendarReauthRequiredException` 으로 변환 —
   use case 가 connection.needs_reauth 로 마킹하고 FE 가 재연결 유도.
 """
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -602,12 +603,15 @@ class GoogleCalendarApiClient:
         self,
         access_token: str,
         archive_todo_id: str,
+        deleting: AbstractSet[str] = frozenset(),
         calendar_id: str = _PRIMARY_CALENDAR,
     ) -> str | None:
         """archiveTodoId 태그로 기존 이벤트 조회(defensive) — create 직전 중복 방지.
 
         create 성공 후 finalize 전에 워커가 죽었을 때, 재시도가 같은 todo 로 중복
         이벤트를 만드는 크래시 윈도우를 닫는다. syncToken 없이 targeted list 호출.
+        반복은 펼치지 않는다 — 회차가 아니라 원본 id 를 돌려줘야 시리즈가 원본에 이어진다.
+        deleting: 곧 지울 일정(원본이면 그 회차도) — 이어 붙이면 뒤이어 지워지므로 건너뛴다.
         """
         url = _CALENDAR_EVENTS_URL.format(calendar_id=calendar_id)
         response = await self._send(
@@ -616,9 +620,9 @@ class GoogleCalendarApiClient:
             headers={"Authorization": f"Bearer {access_token}"},
             params={
                 "privateExtendedProperty": f"{ARCHIVE_TODO_ID_KEY}={archive_todo_id}",
-                "maxResults": 5,
+                "maxResults": 250,
                 "showDeleted": "false",
-                "singleEvents": "true",
+                "singleEvents": "false",
             },
         )
         if response.status_code == 401:
@@ -627,7 +631,13 @@ class GoogleCalendarApiClient:
             raise CalendarApiUnavailableException(
                 f"Calendar lookup failed {response.status_code}: {response.text[:200]}"
             )
-        for item in _json(response).get("items", []):
-            if item.get("status") != "cancelled" and item.get("id"):
-                return item["id"]
-        return None
+        found = [
+            item
+            for item in _json(response).get("items", [])
+            if item.get("status") != "cancelled"
+            and item.get("id")
+            and not deleting & {item["id"], item.get("recurringEventId")}
+        ]
+        # Google 에서 고친 회차도 원본의 표시를 물려받아 함께 온다 — 원본이 있으면 원본.
+        found.sort(key=lambda item: "recurringEventId" in item)
+        return found[0]["id"] if found else None

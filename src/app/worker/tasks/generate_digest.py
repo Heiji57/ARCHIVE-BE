@@ -376,6 +376,10 @@ async def _generate_structured(
     raise DigestInvalidOutputError("Model output failed structure validation twice.")
 
 
+_ROW_WAIT_SECONDS = 1
+_ROW_WAIT_RETRIES = 5
+
+
 @celery_app.task(
     name="worker.generate_digest",
     bind=True,
@@ -384,7 +388,9 @@ async def _generate_structured(
     # SummaryRowNotYetVisibleError docstring 참고) — 예전 설정은 재시도를 한 번도 못 했다.
     max_retries=3,
 )
-async def generate_digest_task(self: Task, digest_id: str, topic_id: str, user_id: str) -> None:
+async def generate_digest_task(
+    self: Task, digest_id: str, topic_id: str, user_id: str, wait_attempt: int = 0
+) -> None:
     # ai.usage 로그의 사용자 귀속 — generate_summary 와 같은 이유로 태스크 밖으로 새지 않는다.
     structlog.contextvars.bind_contextvars(user_id=user_id)
     settings = get_settings()
@@ -395,13 +401,26 @@ async def generate_digest_task(self: Task, digest_id: str, topic_id: str, user_i
     async with factory.begin() as session:
         digest_repo = TopicDigestRepository(session)
         digest = await digest_repo.find_by_id(digest_id, user_id)
-        if digest is None:
-            return
         # 중복 실행 방어. 단 self.retry() 로 다시 온 실행은 직전 시도가 IN_PROGRESS 로
         # 남겨 둔 자기 자신이므로 통과시켜야 한다 — 막으면 재시도가 즉시 끝나 영구 IN_PROGRESS.
-        if digest.status == DigestStatus.IN_PROGRESS and self.request.retries == 0:
-            return
-        await digest_repo.update_status(digest_id, DigestStatus.IN_PROGRESS)
+        # 오래 멈춘 IN_PROGRESS 는 죽은 워커가 남긴 것이라 이어받는다(is_running).
+        if digest is not None:
+            if digest.is_running(datetime.now(timezone.utc)) and self.request.retries == 0:
+                return
+            await digest_repo.update_status(digest_id, DigestStatus.IN_PROGRESS)
+    if digest is None:
+        # 첫 정리는 요청이 커밋되기 전에 돌면 행이 안 보인다 — 잠시 뒤 다시 맡긴다. self.retry() 를
+        # 쓰지 않는 이유: AI 장애 재시도 횟수를 쓰고, retries > 0 이면 위 중복 가드가 풀린다.
+        if wait_attempt < _ROW_WAIT_RETRIES:
+            generate_digest_task.apply_async(
+                args=[digest_id, topic_id, user_id],
+                kwargs={"wait_attempt": wait_attempt + 1},
+                queue="ai_tasks",
+                countdown=_ROW_WAIT_SECONDS,
+            )
+        else:  # 요청이 롤백됐거나 주제를 지웠다 — 만들 것이 없다.
+            _log.warning("generate_digest.row_not_visible", digest_id=digest_id)
+        return
 
     # 사전 동기화: 이 사용자의 embedding_queue 잔여 항목 처리
     try:

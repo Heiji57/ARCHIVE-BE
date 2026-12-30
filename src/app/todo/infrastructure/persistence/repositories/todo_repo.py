@@ -3,12 +3,17 @@ import re
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_, delete, func, or_, select, text, update
+from sqlalchemy import and_, case, delete, func, or_, select, text, update
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.shared.infrastructure.database.soft_delete import INCLUDE_DELETED
-from app.todo.domain.models.todo import RecurrenceRule, Todo, TodoMeta
+from app.todo.domain.models.todo import (
+    GOOGLE_IMPORT_ORIGINS,
+    RecurrenceRule,
+    Todo,
+    TodoMeta,
+)
 from app.todo.domain.models.value_objects import TaskStatus
 from app.todo.domain.repositories.repository import (
     ITodoRepository,
@@ -163,6 +168,7 @@ class TodoRepository(ITodoRepository):
         user_id: str,
         *,
         overdue_before: str | None = None,
+        overdue_since: str | None = None,
         due_from: str | None = None,
         due_to: str | None = None,
         push_status: str | None = None,
@@ -183,6 +189,8 @@ class TodoRepository(ITodoRepository):
                 TodoModel.status != TaskStatus.DONE.value,
                 effective_due < overdue_before,
             )
+        if overdue_since is not None:
+            stmt = stmt.where(effective_due >= overdue_since)
         if due_from is not None:
             stmt = stmt.where(TodoModel.due_date_key >= due_from)
         if due_to is not None:
@@ -254,7 +262,7 @@ class TodoRepository(ITodoRepository):
     async def soft_delete(self, id: str, user_id: str, *, with_series: bool = False) -> None:
         where = self._series_or_self(id) if with_series else TodoModel.id == id
         # push 진행 표식도 비운다 — 이미 claim 한 워커의 finalize 가 sync_attempt_id 불일치로
-        # no-op 이 되고, 그 사이 새로 만든 Google 일정은 워커가 orphan 으로 지운다.
+        # no-op 이 되고, 그 사이 새로 만든 Google 일정은 워커가 삭제 outbox 에 적는다.
         await self._session.execute(
             update(TodoModel)
             .where(where, TodoModel.user_id == user_id)
@@ -262,7 +270,18 @@ class TodoRepository(ITodoRepository):
                 deleted_at=func.now(),
                 sync_attempt_id=None,
                 calendar_push_status=None,
-                push_intent=None,
+                # 휴지통에서는 '연동 중이었다' 는 표시로만 쓴다 — 연동을 푸는 중이었거나 끊긴 뒤
+                # 남은 일정 id 를 되살리기가 다시 이어 붙이지 않게(claim 은 휴지통 행을 안 본다).
+                push_intent=case(
+                    (
+                        and_(
+                            TodoModel.calendar_push_status.is_not(None),
+                            TodoModel.push_intent.is_distinct_from("delete"),
+                        ),
+                        "push",
+                    ),
+                    else_=None,
+                ),
                 push_started_at=None,
             )
         )
@@ -294,8 +313,27 @@ class TodoRepository(ITodoRepository):
         model = result.scalar_one_or_none()
         return self._to_entity(model) if model else None
 
-    async def restore(self, id: str, user_id: str) -> None:
-        # 휴지통에 들어갈 때 Google 일정은 지웠다 — 연동 흔적을 비우고 필요하면 새로 보낸다.
+    async def restore(self, id: str, user_id: str, *, keep_link: bool = False) -> None:
+        if keep_link:
+            linked = TodoModel.push_intent.is_not(None)  # soft_delete 가 남긴 표시
+            # 시리즈의 취소한 회차는 보내지 않는다(relink_series_exceptions 와 같은 규칙).
+            cancelled_slot = and_(TodoModel.series_id.is_not(None), TodoModel.status == "cancelled")
+            imported = TodoModel.external_origin.in_(GOOGLE_IMPORT_ORIGINS)
+            skip = or_(~linked, cancelled_slot)
+            link: dict[str, Any] = {
+                "calendar_push_status": case(
+                    (skip, None), (imported, "synced"), else_="pending"
+                ),
+                "push_intent": case((or_(skip, imported), None), else_="push"),
+            }
+        else:
+            # 휴지통에 들어갈 때 Google 일정은 지웠다 — 연동 흔적을 비우고 필요하면 새로 보낸다.
+            link = {
+                "google_event_id": None,
+                "master_google_event_id": None,
+                "calendar_push_status": None,
+                "push_intent": None,
+            }
         await self._session.execute(
             update(TodoModel)
             .where(
@@ -305,11 +343,8 @@ class TodoRepository(ITodoRepository):
             )
             .values(
                 deleted_at=None,
-                google_event_id=None,
-                master_google_event_id=None,
-                calendar_push_status=None,
-                push_intent=None,
                 push_retry_count=0,
+                **link,
             )
             .execution_options(**INCLUDE_DELETED)
         )
@@ -605,6 +640,15 @@ class TodoRepository(ITodoRepository):
         )
         return result.first() is not None
 
+    async def is_linked_to(self, todo_id: str, user_id: str, google_event_id: str) -> bool:
+        result = await self._session.execute(
+            text(
+                "SELECT google_event_id FROM todos WHERE id=:id AND user_id=:user_id FOR UPDATE"
+            ),
+            {"id": todo_id, "user_id": user_id},
+        )
+        return result.scalar_one_or_none() == google_event_id
+
     async def finalize_delete_success(
         self, todo_id: str, user_id: str, attempt_id: str
     ) -> bool:
@@ -722,7 +766,7 @@ class TodoRepository(ITodoRepository):
         """exception row upsert.
 
         ON CONFLICT (series_id, original_date_key) WHERE series_id IS NOT NULL
-        → 충돌 시 모든 콘텐츠 컬럼 UPDATE (push 컬럼 제외).
+        → 충돌 시 모든 콘텐츠 컬럼 UPDATE (push 컬럼은 회차를 취소할 때만 비움).
         """
         rule_json = json.dumps(_rule_to_dict(todo.recurrence_rule)) if todo.recurrence_rule else None
         result = await self._session.execute(
@@ -748,7 +792,14 @@ class TodoRepository(ITodoRepository):
                 "  master_google_event_id=EXCLUDED.master_google_event_id,"
                 "  tags=EXCLUDED.tags, due_date_key=EXCLUDED.due_date_key,"
                 "  calendar_id=EXCLUDED.calendar_id,"
-                "  external_origin=COALESCE(todos.external_origin, EXCLUDED.external_origin)"
+                "  external_origin=COALESCE(todos.external_origin, EXCLUDED.external_origin),"
+                # 취소한 회차는 보낼 것이 없다 — 남은 보내기가 방금 적은 삭제를 취소하지 않게.
+                "  calendar_push_status=CASE WHEN EXCLUDED.status='cancelled' THEN NULL"
+                "    ELSE todos.calendar_push_status END,"
+                "  push_intent=CASE WHEN EXCLUDED.status='cancelled' THEN NULL"
+                "    ELSE todos.push_intent END,"
+                "  sync_attempt_id=CASE WHEN EXCLUDED.status='cancelled' THEN NULL"
+                "    ELSE todos.sync_attempt_id END"
                 f" RETURNING {_TODO_RETURNING}"
             ),
             {

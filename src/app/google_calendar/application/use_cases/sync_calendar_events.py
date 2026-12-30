@@ -29,6 +29,7 @@ from app.shared.domain.utils.id import generate_id
 from app.shared.infrastructure.config.oauth import GoogleCalendarConfig
 from app.todo.domain.models.todo import Todo
 from app.todo.domain.models.value_objects import TaskStatus
+from app.todo.domain.repositories.calendar_delete_outbox import ICalendarDeleteOutboxRepository
 from app.todo.domain.repositories.repository import ITodoRepository
 from app.todo.domain.utils.recurrence import (
     compute_instance_due,
@@ -87,6 +88,7 @@ class SyncCalendarEventsUseCase:
         todo_repo: ITodoRepository,
         settings_repo: IUserSettingsRepository,
         trash_notice: TrashedTodosNotice | None = None,
+        calendar_deletes: ICalendarDeleteOutboxRepository | None = None,
     ) -> None:
         self._connection_repo = connection_repo
         self._event_repo = event_repo
@@ -95,6 +97,7 @@ class SyncCalendarEventsUseCase:
         self._todo_repo = todo_repo
         self._settings_repo = settings_repo
         self._trash_notice = trash_notice
+        self._calendar_deletes = calendar_deletes
         self._auto_delete: bool | None = None
 
     async def execute(
@@ -124,6 +127,20 @@ class SyncCalendarEventsUseCase:
         if access_token is None:
             return conn  # needs_reauth — FE 재연결 유도
 
+        # 앱에서 지웠지만 Google 에는 아직 있는 일정 — 휴지통까지 비웠으면 가리키는 할 일이 없어
+        # Google 원본으로 보이므로 다시 가져오지 않게 뺀다. 조회 **전에** 읽는다 — 뒤에 읽으면
+        # 그 사이 지워진 일정이 목록에는 있고 여기에는 없다.
+        deleting = (
+            await self._calendar_deletes.pending_event_ids(user_id)
+            if self._calendar_deletes is not None
+            else set()
+        )
+        deleting_todos = (
+            await self._calendar_deletes.pending_todo_ids(user_id)
+            if self._calendar_deletes is not None
+            else set()
+        )
+
         # ── 이벤트 조회 (증분 / full) ──────────────────────────────────────────
         try:
             page = await self._fetch(conn, now)
@@ -152,7 +169,18 @@ class SyncCalendarEventsUseCase:
         trashed = 0
 
         # 반복 원본을 먼저 — 같은 페이지의 수정·취소 회차가 방금 만든 base 를 찾게.
-        events = sorted(page.events, key=lambda raw: raw.recurrence is None)
+        events = sorted(
+            (
+                raw
+                for raw in page.events
+                if raw.status == "cancelled"
+                or not (
+                    deleting & {raw.google_event_id, raw.recurring_event_id}
+                    or raw.archive_todo_id in deleting_todos
+                )
+            ),
+            key=lambda raw: raw.recurrence is None,
+        )
 
         # archiveTodoId 표시는 **이 사용자의 할 일(휴지통 포함)이 있을 때만** "ARCHIVE 가 올린
         # 일정"으로 본다. 다른 ARCHIVE 환경(로컬 개발 등)이 같은 Google 계정에 올린 일정은

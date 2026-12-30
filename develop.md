@@ -1700,7 +1700,7 @@ except B:
 
 해결: 재시도 대상 호출을 **바깥 try 의 body 안에 중첩된 try/except** 로 감싼다. 그러면 소진 시 재발생한 예외가 중첩 구조를 완전히 빠져나온 뒤 바깥 try 의 except 절들로 새로 매칭된다. 실제 사례는 `app/worker/tasks/generate_summary.py` 의 Gemini 호출부(`try: gemini = ...; content = await gemini.generate(prompt) except AIServiceUnavailableException as exc: raise self.retry(...)` 가 바깥 T1/T2 try 의 body 안에 중첩돼 있고, 바깥엔 `except Retry: raise` / `except Exception: ...FAILED 마킹...` 만 있다) 참고.
 
-같은 패턴을 쓰는 태스크: `generate_summary`, `generate_digest`(재시도 실행은 직전 시도가 남긴 IN_PROGRESS 를 중복 실행으로 오인하지 않도록 `self.request.retries > 0` 이면 가드 통과), `delete_calendar_event`.
+같은 패턴을 쓰는 태스크: `generate_summary`, `generate_digest`. 둘 다 재시도 실행은 직전 시도가 남긴 IN_PROGRESS 를 중복 실행으로 오인하지 않도록 `self.request.retries > 0` 이면 가드 통과.
 
 ### 로깅 — 형식·추적·레벨 정책
 
@@ -1716,7 +1716,14 @@ except B:
 - 여러 모듈이 쓰는 외부 실패는 `shared/domain/exceptions/external.py` (메일·캐시·AI). AI 는 `AIServiceUnavailable`(+`AIQuotaExceeded`) = 재시도, `AIRequestRejected`/`AIEmptyResponse` = 재시도 무의미.
 - DB unique 제약 경쟁(check-then-insert 를 동시 요청이 함께 통과)은 repository 가 `shared/infrastructure/database/errors.py` 의 `translate_unique_violations({제약명: 도메인예외})` 로 flush 를 감싸 사전 체크와 같은 409 로 번역한다. 매핑에 없는 제약은 전파. (folders 는 028, retro_templates 는 036 의 유니크 인덱스 — 인덱스 이름이 constraint_name 으로 온다)
 - 호출부는 **구체 예외만** 잡고 종류별로 대응한다(재시도 / 재인증 / 실패 확정 / degrade). 다른 의미의 예외를 빌려 쓰지 않는다(예: 빈 AI 응답에 NotFound 금지).
-- `except Exception` 은 아래 경계에서만 허용하며, 여기까지 온 것은 코드 버그로 보고 traceback 과 함께 남긴다: ① 워커 태스크 최상위(FAILED 확정 후 재발생) ② OAuth 팝업 HTML 콜백 ③ 배치 항목 격리 루프 ④ 정리 후 재발생 ⑤ lifespan 종료 정리. 그 외 "주 작업은 이미 끝난 best-effort 부가 작업"(SSE 알림 publish, orphan 이벤트 정리, 락 해제)은 `except Exception` 대신 예상되는 구체 예외(RedisError, Calendar 도메인 예외)만 잡고 warning.
+- `except Exception` 은 아래 경계에서만 허용하며, 여기까지 온 것은 코드 버그로 보고 traceback 과 함께 남긴다: ① 워커 태스크 최상위(FAILED 확정 후 재발생) ② OAuth 팝업 HTML 콜백 ③ 배치 항목 격리 루프 ④ 정리 후 재발생 ⑤ lifespan 종료 정리. 그 외 "주 작업은 이미 끝난 best-effort 부가 작업"(SSE 알림 publish, 락 해제)은 `except Exception` 대신 예상되는 구체 예외(RedisError, Calendar 도메인 예외)만 잡고 warning.
+
+### Outbox — 커밋된 것만 외부에 보내기
+
+DB 변경과 짝이 되는 외부 호출은 요청에서 바로 하거나 `BackgroundTasks` 로 넘기지 않는다(커밋보다 먼저 돌 수 있고, 실패하면 사라진다). 같은 트랜잭션에서 outbox 행을 쓰고 beat 작업이 매분 비운다.
+
+- 공통: `shared/infrastructure/database/outbox.py`(`OutboxMixin`·`OutboxRepository`), 실행은 `worker/outbox.py` `run_one` — 행을 잠근 채 호출하고, 성공하면 지우고, 실패하면 1분부터 두 배씩(최대 1시간) 늦춰 다시, 24시간이 지나면 `outbox.gave_up` error 로그를 남기고 지운다. 호출은 두 번 가도 괜찮아야 한다.
+- `calendar_delete_outbox`(지울 일정 id, 모르면 할 일 id 로 찾아 지움) → `worker.drain_calendar_deletes`(calendar 큐), `token_revocation_outbox` → `worker.revoke_account_tokens`(default 큐).
 
 ### Beat 스케줄 — 사용자 tz 기반 자동 요약
 
@@ -1745,6 +1752,7 @@ celery_app.conf.beat_schedule = {
 5. `auto_summary_*` 플래그와 schedule type 매칭 확인
 6. fan-out 시 사용자별 결정적 지터 적용 — `countdown = hash(user_id) % SUMMARY_JITTER_SECONDS`
 7. `last_summary_date_local` 갱신
+8. 3~24시간 된 PENDING·IN_PROGRESS 요약을 다시 보냄 — 보내지 못했거나 사라진 작업, 워커가 죽어 멈춘 것
 
 **환경 변수**:
 - `SUMMARY_JITTER_SECONDS` (기본 1800) — 0이면 정시, 1800이면 0~30분 분산, 3600이면 0~60분 분산

@@ -86,10 +86,12 @@ def rank(
     model: BehaviorModel,
     ctx: dict[str, str],
     seed: str,
+    never_hide: tuple[str, ...] = (),
 ) -> list[SuggestionCandidate]:
     """뽑은 받아들일 확률 × 급함 순. 너무 낮게 뽑힌 것은 이번엔 뺀다. 버튼은 자주 누른 순.
 
     후보마다 씨앗이 따로라 다른 후보가 빠지거나 늘어도 그 후보의 뽑힌 값은 같다.
+    `never_hide` 종류는 낮게 뽑혀도 빼지 않고 순서만 뒤로 간다.
     """
     if not model.can_rank:
         return [_order_actions(c, model) for c in candidates]
@@ -97,7 +99,7 @@ def rank(
     for i, c in enumerate(candidates):
         a, b = accept_params(model, c.kind, ctx)
         theta = _rng(seed, c).betavariate(a, b)
-        if theta < HIDE_BELOW:
+        if theta < HIDE_BELOW and c.kind not in never_hide:
             continue
         scored.append((theta * c.urgency, i, replace(_order_actions(c, model), learned=True)))
     scored.sort(key=lambda x: (-x[0], x[1]))
@@ -105,12 +107,12 @@ def rank(
 
 
 def _order_actions(c: SuggestionCandidate, model: BehaviorModel) -> SuggestionCandidate:
-    """자주 누른 버튼을 앞으로. 미룬 일의 '내려놓기'는 규칙이 정한 맨 앞을 지킨다."""
+    """자주 누른 버튼을 앞으로. '칸에 넣기'(놓친 할 일)는 규칙이 정한 맨 앞을 지킨다."""
     prefs = model.actions.get(c.kind)
     if not prefs or len(c.actions) < 2:
         return c
-    pinned = [a for a in c.actions if a.code == "drop"]
-    rest = [a for a in c.actions if a.code != "drop"]
+    pinned = [a for a in c.actions if a.code == "schedule"]
+    rest = [a for a in c.actions if a.code != "schedule"]
     order = sorted(range(len(rest)), key=lambda i: (-prefs.get(rest[i].code, 0.0), i))
     actions: tuple[SuggestionAction, ...] = (*pinned, *(rest[i] for i in order))
     return c if actions == c.actions else replace(c, actions=actions)

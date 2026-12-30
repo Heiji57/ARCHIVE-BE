@@ -79,9 +79,8 @@ def test_unbound_async_task_still_runs(probe_app):
 def test_project_celery_app_uses_the_context_task():
     from app.worker.tasks.generate_digest import generate_digest_task
     from app.worker.tasks.generate_summary import generate_summary_task
-    from app.worker.tasks.push_calendars import delete_calendar_event_task
 
-    for task in (generate_summary_task, generate_digest_task, delete_calendar_event_task):
+    for task in (generate_summary_task, generate_digest_task):
         assert isinstance(task, AsyncContextTask), task.name
 
 

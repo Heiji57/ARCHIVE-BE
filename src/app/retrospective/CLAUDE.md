@@ -3,7 +3,7 @@
 이 디렉토리(`src/app/retrospective/`)에서 작업할 때 적용되는 컨벤션. 루트 `CLAUDE.md`의 Key Conventions에서 이관됨.
 
 - **회고 템플릿 정책**: `retro_templates` 테이블에 retro_type별 마크다운 템플릿 저장. 회원가입/OAuth 온보딩 시 기본 4종(daily/weekly/monthly/yearly, `is_default=true`) 자동 시드 (`SeedRetroTemplatesUseCase`). 활성 선택은 `user_settings.active_retro_template_ids` (JSONB). 기본 표준 본문은 `retrospective/domain/constants/retro_template_defaults.py`. `is_default=true` 삭제 불가(400). 활성 템플릿 삭제 시 기본 템플릿으로 자동 폴백. `POST /templates/{id}/reset` 으로 기본 템플릿 내용 복원 가능 (커스텀 불가). 에러 코드: `TEMPLATE_NOT_FOUND`(404), `TEMPLATE_DEFAULT_NOT_DELETABLE`(400), `TEMPLATE_TYPE_MISMATCH`(422), `TEMPLATE_NAME_DUPLICATED`(409).
-- **AI 자동 요약 스케줄링**: Celery beat은 매시간 정각 단일 dispatcher(`dispatch_summaries_for_tz`)만 발사. 각 사용자의 현지 1am 도달 시 fan-out. `last_summary_date_local`로 DST 중복 방지. `SUMMARY_JITTER_SECONDS` 환경 변수로 부하 분산 폭 제어 (기본 1800s).
+- **AI 자동 요약 스케줄링**: Celery beat은 매시간 정각 단일 dispatcher(`dispatch_summaries_for_tz`)만 발사. 각 사용자의 현지 1am 도달 시 fan-out. `last_summary_date_local`로 DST 중복 방지. 한 사용자의 오류는 그 사용자만 건너뛴다. 보내지 못하거나 사라진 작업은 PENDING 행이 남으므로, dispatcher 가 매시간 3~24시간 된 PENDING 을 다시 보낸다(`_resend_stale_pending`). 만들던 워커가 죽어 IN_PROGRESS 에 멈춘 것도 같은 기간이면 PENDING 으로 되돌려 함께 보낸다. `SUMMARY_JITTER_SECONDS` 환경 변수로 부하 분산 폭 제어 (기본 1800s).
 - **AI 요약 데이터 소스 정책**: 모든 경로(수동/자동)에서 단일 task `worker.generate_summary` 사용. summary_type 별 데이터 소스는 `retrospective/infrastructure/ai/strategies.py` 의 strategy 가 결정한다.
   - **weekly**  : 그 주의 일일 entry + 그 주의 **`in-progress` / `done` 상태 todo** (`EntriesAndTodosStrategy`). `not-start` todo 는 제외.
   - **monthly** : 주 단위 하이브리드 — weekly summary 있으면 사용, 없으면 그 주 entries. weekly 가 있어도 갱신 이후 추가된 entry 가 있으면 자동 첨부 (`MonthlyHybridStrategy`, 방식 B)

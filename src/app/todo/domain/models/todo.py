@@ -10,6 +10,8 @@ from app.todo.domain.exceptions.exceptions import (
 )
 from app.todo.domain.models.value_objects import TaskStatus
 
+GOOGLE_IMPORT_ORIGINS = ("google", "google_invite")
+
 
 @dataclass(frozen=True)
 class RecurrenceRule:
@@ -66,6 +68,11 @@ class Todo(BaseEntity):
     push_started_at: datetime | None = None
     sync_attempt_id: str | None = None
     push_retry_count: int = 0
+
+    @property
+    def is_google_import(self) -> bool:
+        """Google 에서 가져온 일정 — `external_origin` 에는 AI 가 만든 할 일의 출처도 있다."""
+        return self.external_origin in GOOGLE_IMPORT_ORIGINS
 
     @property
     def is_calendar_linked(self) -> bool:

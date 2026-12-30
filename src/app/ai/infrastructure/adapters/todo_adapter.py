@@ -22,9 +22,10 @@ from app.todo.application.use_cases.get_todos_filtered import GetTodosFilteredUs
 from app.todo.application.use_cases.trash import TodoTrashUseCase
 from app.todo.domain.models.todo import Todo
 from app.todo.domain.models.value_objects import TaskStatus
+from app.todo.domain.repositories.calendar_delete_outbox import ICalendarDeleteOutboxRepository
 from app.todo.domain.repositories.repository import ITodoRepository
 from app.todo.domain.utils.recurrence import is_virtual_id, make_virtual, parse_virtual_id
-from app.todo.infrastructure.side_effects import after_update, enqueue_delete, enqueue_push
+from app.todo.infrastructure.side_effects import after_update, enqueue_push
 from app.topic.domain.repositories.repository import (
     IEmbeddingQueueRepository,
     ITodoEmbeddingRepository,
@@ -56,6 +57,9 @@ def to_snapshot(t: Todo) -> TodoSnapshot:
         recurring=t.series_id is not None or is_virtual_id(t.id) or t.is_series_base,
         origin=t.external_origin or "user",
         google_linked=t.is_calendar_linked,
+        description=t.description,
+        calendar_id=t.calendar_id,
+        completed_at=t.completed_at,
     )
 
 
@@ -93,6 +97,7 @@ class TodoAdapter:
         todo_emb_repo: ITodoEmbeddingRepository,
         trash_uc: TodoTrashUseCase,
         observer: TodoChangeObserver,
+        calendar_deletes: ICalendarDeleteOutboxRepository,
     ) -> None:
         self._repo = todo_repo
         self._batch = batch_uc
@@ -102,6 +107,7 @@ class TodoAdapter:
         self._emb = todo_emb_repo
         self._trash = trash_uc
         self._observer = observer
+        self._calendar_deletes = calendar_deletes
 
     async def list_on(self, user_id: str, date_key: str) -> list[TodoSnapshot]:
         todos = await GetTodosByDateUseCase(self._repo).execute(
@@ -110,10 +116,22 @@ class TodoAdapter:
         return [to_snapshot(t) for t in todos]
 
     async def list_overdue(
-        self, user_id: str, tz: str, limit: int, today: str | None = None
+        self,
+        user_id: str,
+        tz: str,
+        limit: int,
+        today: str | None = None,
+        since: str | None = None,
     ) -> list[TodoSnapshot]:
         todos = await GetTodosFilteredUseCase(self._repo).execute(
-            GetTodosFilteredQuery(user_id=user_id, tz=tz, overdue=True, size=limit, today=today)
+            GetTodosFilteredQuery(
+                user_id=user_id,
+                tz=tz,
+                overdue=True,
+                size=limit,
+                today=today,
+                overdue_since=since,
+            )
         )
         return [to_snapshot(t) for t in todos]
 
@@ -179,6 +197,7 @@ class TodoAdapter:
         end_time: datetime | None,
         timezone: str | None,
         origin: str | None = None,
+        tags: list[str] | None = None,
     ) -> str:
         """POST /todos 와 같은 후속 작업(Google push 예약, 임베딩)까지."""
         todo = await self._create.execute(
@@ -189,6 +208,7 @@ class TodoAdapter:
                 start_time=start_time,
                 end_time=end_time,
                 timezone=timezone if start_time or end_time else None,
+                tags=list(tags or []),
             )
         )
         if origin:
@@ -204,7 +224,9 @@ class TodoAdapter:
         """DELETE /todos/{id}(이번 회차)와 같은 후속 작업(Google 일정 정리, 임베딩 삭제)까지."""
         outcome = await self._delete.execute(todo_id=todo_id, user_id=user_id)
         if outcome.delete_google_event_id:
-            enqueue_delete(user_id, outcome.delete_google_event_id)
+            await self._calendar_deletes.add(user_id, outcome.delete_google_event_id)
+        if outcome.delete_event_of_todo_id:
+            await self._calendar_deletes.add_by_todo(user_id, outcome.delete_event_of_todo_id)
         if outcome.push_todo_id:
             enqueue_push(user_id, outcome.push_todo_id)
         await self._emb.delete_by_todo(todo_id)

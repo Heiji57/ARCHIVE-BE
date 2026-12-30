@@ -184,6 +184,18 @@ class IRetroSummaryRepository(ABC):
         ...
 
     @abstractmethod
+    async def reset_stale_in_progress(self, since: datetime, before: datetime) -> None:
+        """만들던 워커가 죽어 IN_PROGRESS 에 멈춘 요약을 PENDING 으로 — 기간은
+        `find_stale_pending` 과 같다(PENDING 이 된 시각 기준)."""
+        ...
+
+    @abstractmethod
+    async def find_stale_pending(self, since: datetime, before: datetime) -> list[RetroSummary]:
+        """모든 사용자에서 since~before 사이에 PENDING 이 된 뒤 그대로인 요약(작업이 사라진 것).
+        사용자별로, 재료가 되는 짧은 기간부터(주간 → 월간 → 연간, 이른 기간 먼저)."""
+        ...
+
+    @abstractmethod
     async def find_all_by_type(
         self, user_id: str, summary_type: SummaryType
     ) -> list[RetroSummary]: ...

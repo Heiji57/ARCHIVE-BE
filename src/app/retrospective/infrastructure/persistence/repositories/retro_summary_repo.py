@@ -1,6 +1,6 @@
-from datetime import date
+from datetime import date, datetime
 
-from sqlalchemy import Select, func, or_, select
+from sqlalchemy import Select, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.retrospective.domain.exceptions.exceptions import SummaryAlreadyInProgressException
@@ -14,6 +14,10 @@ from app.retrospective.infrastructure.persistence.models.retro_summary_model imp
     RetroSummaryModel,
 )
 from app.shared.infrastructure.database.errors import translate_unique_violations
+from app.user.infrastructure.persistence.models.user_model import UserModel
+
+# PENDING 이 된 시각 — 새로 만들면 created_at, 다시 만들면 updated_at.
+_PENDING_AT = func.coalesce(RetroSummaryModel.updated_at, RetroSummaryModel.created_at)
 
 # 사전 중복 체크를 동시 요청이 함께 통과했을 때 — 늦은 쪽도 같은 409 를 받게 한다.
 _UNIQUE_VIOLATIONS = {
@@ -102,6 +106,40 @@ class RetroSummaryRepository(IRetroSummaryRepository):
         )
         model = result.scalar_one_or_none()
         return self._to_entity(model) if model else None
+
+    async def reset_stale_in_progress(self, since: datetime, before: datetime) -> None:
+        # 조건부 UPDATE — 그 사이 끝난 요약을 되돌리지 않는다.
+        await self._session.execute(
+            update(RetroSummaryModel)
+            .where(
+                RetroSummaryModel.status == SummaryStatus.IN_PROGRESS.value,
+                _PENDING_AT >= since,
+                _PENDING_AT < before,
+            )
+            .values(status=SummaryStatus.PENDING.value)
+        )
+
+    async def find_stale_pending(self, since: datetime, before: datetime) -> list[RetroSummary]:
+        result = await self._session.execute(
+            select(RetroSummaryModel)
+            # 지운 계정은 soft delete 리스너가 users 에서 뺀다.
+            .join(UserModel, UserModel.id == RetroSummaryModel.user_id)
+            .where(
+                RetroSummaryModel.status == SummaryStatus.PENDING.value,
+                _PENDING_AT >= since,
+                _PENDING_AT < before,
+            )
+            .order_by(
+                RetroSummaryModel.user_id,
+                case(
+                    (RetroSummaryModel.summary_type == SummaryType.WEEKLY.value, 0),
+                    (RetroSummaryModel.summary_type == SummaryType.MONTHLY.value, 1),
+                    else_=2,
+                ),
+                RetroSummaryModel.period_start,
+            )
+        )
+        return [self._to_entity(m) for m in result.scalars()]
 
     async def find_all_by_type(self, user_id: str, summary_type: SummaryType) -> list[RetroSummary]:
         result = await self._session.execute(
