@@ -24,6 +24,7 @@ from app.ai.application.use_cases.usage import AiUsageService
 from app.ai.domain.repositories.repository import IConversationRepository
 from app.ai.infrastructure.container.providers import AiProvider
 from app.ai.infrastructure.events import CommitAwareSink, RedisEventSink
+from app.auth.infrastructure.container.providers import AuthProvider
 from app.calendars.infrastructure.container.providers import CalendarsProvider
 from app.chat.infrastructure.container.providers import ChatProvider
 from app.data.infrastructure.container.providers import DataProvider
@@ -39,6 +40,7 @@ from app.shared.domain.exceptions.base import BaseAppException
 from app.shared.domain.exceptions.external import AIServiceException
 from app.shared.infrastructure.config.settings import get_settings
 from app.shared.infrastructure.container.providers import AppProvider, RequestProvider
+from app.todo.infrastructure.container.providers import TodoProvider
 from app.worker.celery_app import celery_app
 
 _log = structlog.get_logger(__name__)
@@ -55,6 +57,8 @@ def _get_container() -> AsyncContainer:
             AiProvider(),
             DataProvider(),
             ChatProvider(),
+            TodoProvider(),
+            AuthProvider(),
         )
     return _container
 

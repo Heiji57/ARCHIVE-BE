@@ -56,6 +56,9 @@ from app.todo.application.use_cases.batch_update_todos import BatchUpdateTodosUs
 from app.todo.application.use_cases.create_todo import CreateTodoUseCase
 from app.todo.application.use_cases.delete_todo import DeleteTodoUseCase
 from app.todo.application.use_cases.update_todo import UpdateTodoUseCase
+from app.todo.infrastructure.persistence.repositories.calendar_delete_outbox_repo import (
+    CalendarDeleteOutboxRepository,
+)
 from app.todo.infrastructure.persistence.repositories.todo_repo import TodoRepository
 from app.topic.infrastructure.persistence.repositories.chunk_repo import (
     EntryChunkRepository,
@@ -146,6 +149,7 @@ def _todo_port(s) -> TodoAdapter:
         TodoEmbeddingRepository(s),
         None,  # type: ignore[arg-type]  # 휴지통 되살리기 — 이 테스트에선 안 씀
         None,  # type: ignore[arg-type]  # 행동 학습 알림 — 이 테스트에선 안 씀
+        CalendarDeleteOutboxRepository(s),
     )
 
 

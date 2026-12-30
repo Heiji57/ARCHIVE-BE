@@ -25,6 +25,16 @@ class SuggestionRepository(ISuggestionRepository):
         )
         return [self._to_entity(m) for m in result.scalars()]
 
+    async def list_resolved_since(self, user_id: str, from_date_key: str) -> list[Suggestion]:
+        result = await self._session.execute(
+            select(AiSuggestionModel).where(
+                AiSuggestionModel.user_id == user_id,
+                AiSuggestionModel.date_key >= from_date_key,
+                AiSuggestionModel.status.in_(("applied", "dismissed")),
+            )
+        )
+        return [self._to_entity(m) for m in result.scalars()]
+
     async def find_by_id(
         self, suggestion_id: str, user_id: str, for_update: bool = False
     ) -> Suggestion | None:

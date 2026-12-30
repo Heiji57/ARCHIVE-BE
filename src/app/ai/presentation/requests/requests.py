@@ -1,7 +1,14 @@
 import re
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 
 class ApplySuggestionRequest(BaseModel):
@@ -14,6 +21,28 @@ class ApplySuggestionRequest(BaseModel):
     action_code: str | None = Field(default=None, max_length=32, alias="actionCode")
 
     model_config = {"populate_by_name": True}
+
+
+def _unique_ids(v: list[str]) -> list[str]:
+    if len(set(v)) != len(v):
+        raise ValueError("suggestionIds must be unique")
+    return v
+
+
+class UndoSuggestionsBatchRequest(BaseModel):
+    """한 번에 되돌릴 추천 1~100개(중복 불가)."""
+
+    suggestion_ids: Annotated[list[str], AfterValidator(_unique_ids)] = Field(
+        min_length=1, max_length=100, alias="suggestionIds"
+    )
+
+    model_config = {"populate_by_name": True}
+
+
+class ApplySuggestionsBatchRequest(UndoSuggestionsBatchRequest):
+    """여러 추천에 같은 행동(`actions[].code`)을 한 번에."""
+
+    action_code: str = Field(max_length=32, alias="actionCode")
 
 
 class DismissSuggestionRequest(BaseModel):

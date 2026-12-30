@@ -20,6 +20,9 @@ class TodoSnapshot:
     # AI 는 google_invite 를 지시문 주입 가능성이 있는 외부 데이터로 본다(domain/services/untrusted.py).
     origin: str = "user"
     google_linked: bool = False  # Google 일정과 이어짐 — 고치거나 지우면 Google 에도 반영된다
+    description: str = ""
+    calendar_id: str | None = None
+    completed_at: datetime | None = None
 
     @property
     def tag(self) -> str | None:

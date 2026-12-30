@@ -32,6 +32,9 @@ from app.retrospective.infrastructure.persistence.repositories.journal_entry_rep
 )
 from app.todo.application.use_cases.delete_todo import DeleteTodoUseCase
 from app.todo.application.use_cases.trash import TodoTrashUseCase
+from app.todo.infrastructure.persistence.repositories.calendar_delete_outbox_repo import (
+    CalendarDeleteOutboxRepository,
+)
 from app.todo.infrastructure.persistence.repositories.todo_repo import TodoRepository
 from app.topic.infrastructure.persistence.repositories.chunk_repo import (
     EntryChunkRepository,
@@ -132,7 +135,11 @@ async def _entry(s, eid, date_key="2026-11-16", folder_id=None, user=_A):
 
 def _trash(s, auto_push=False) -> TrashUseCase:
     todos = TodoTrashUseCase(
-        TodoRepository(s), _Settings(auto_push), CalendarRepository(s), TodoEmbeddingRepository(s)
+        TodoRepository(s),
+        _Settings(auto_push),
+        CalendarRepository(s),
+        TodoEmbeddingRepository(s),
+        CalendarDeleteOutboxRepository(s),
     )
     entries = EntryTrashUseCase(JournalEntryRepository(s), EntryChunkRepository(s))
     return TrashUseCase(todos, entries)

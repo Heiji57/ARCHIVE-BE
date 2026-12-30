@@ -1,9 +1,13 @@
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from app.shared.domain.models.base import BaseEntity
 from app.topic.domain.models.structured_digest import StructuredDigest
 from app.topic.domain.models.value_objects import DigestStatus
+
+# 이보다 오래 '정리 중' 이면 워커가 죽은 것으로 보고 다시 시작할 수 있게 한다. 재시도할 때마다
+# 상태를 다시 쓰므로(updated_at) 살아 있는 작업은 한 번의 시도 시간만 넘지 않으면 된다.
+DIGEST_STUCK_AFTER = timedelta(minutes=30)
 
 
 @dataclass(kw_only=True)
@@ -27,6 +31,12 @@ class TopicDigest(BaseEntity):
     source_entry_ids: list[str] = field(default_factory=list)
     # 구조화 정리(큰 주제·날짜별 한 일·근거). 구조화 도입 전 정리는 None — 다시 정리하면 채워진다.
     structured: StructuredDigest | None = None
+
+    def is_running(self, now: datetime) -> bool:
+        return (
+            self.status == DigestStatus.IN_PROGRESS
+            and now - (self.updated_at or self.created_at) < DIGEST_STUCK_AFTER
+        )
 
 
 @dataclass(kw_only=True)

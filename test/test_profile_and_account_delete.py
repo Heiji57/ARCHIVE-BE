@@ -173,7 +173,10 @@ class _Sessions:
 class _OAuth:
     def __init__(self) -> None:
         self.rows = [
-            SimpleNamespace(id="oc1", provider=OAuthProvider.GITHUB, access_token="gh_tok")
+            SimpleNamespace(
+                id="oc1", provider=OAuthProvider.GITHUB, provider_user_id="gh1",
+                access_token="gh_tok",
+            )
         ]
 
     async def find_by_user_id(self, user_id):
@@ -185,7 +188,7 @@ class _OAuth:
 
 class _Cal:
     def __init__(self) -> None:
-        self.conn = SimpleNamespace(refresh_token="g_refresh")
+        self.conn = SimpleNamespace(google_user_id="g1", refresh_token="g_refresh")
 
     async def find_by_user_id(self, user_id):
         return self.conn
@@ -210,9 +213,19 @@ class _Chat:
         self.deleted.append(user_id)
 
 
+class _Revocations:
+    def __init__(self) -> None:
+        self.added: set[tuple[str, str, str, str]] = set()
+
+    async def add(self, user_id, provider, provider_user_id, token):
+        self.added.add((user_id, provider, provider_user_id, token))
+
+
 def _delete_uc(users):
-    parts = SimpleNamespace(oauth=_OAuth(), cal=_Cal(), chat=_Chat())
-    uc = DeleteAccountUseCase(users, parts.oauth, parts.cal, parts.chat)  # type: ignore[arg-type]
+    parts = SimpleNamespace(oauth=_OAuth(), cal=_Cal(), chat=_Chat(), revocations=_Revocations())
+    uc = DeleteAccountUseCase(  # type: ignore[arg-type]
+        users, parts.oauth, parts.cal, parts.chat, parts.revocations
+    )
     return uc, parts
 
 
@@ -246,11 +259,12 @@ async def test_delete_account_db_step_then_post_commit_lockout():
     # 트랜잭션 단계: 계정·연결·사진 키만
     assert users.soft_deleted == ["usr_p"] and users.user.avatar_key is None
     assert parts.oauth.rows == [] and parts.cal.conn is None
-    assert {(t.provider, t.token) for t in deleted.tokens} == {
-        ("github", "gh_tok"),
-        ("google", "g_refresh"),
+    # 철회할 토큰도 같은 트랜잭션에 — 롤백되면 철회도 없다
+    assert parts.revocations.added == {
+        ("usr_p", "github", "gh1", "gh_tok"),
+        ("usr_p", "google", "g1", "g_refresh"),
     }
-    # 커밋 뒤 단계: 표식·세션·사진 파일·외부 토큰
+    # 커밋 뒤 단계: 표식·세션·사진 파일
     sessions, marker, storage = _Sessions(), _Marker(), _Storage()
     await FinishAccountDeletionUseCase(sessions, marker, storage).execute(  # type: ignore[arg-type]
         deleted.user_id, deleted.avatar_key
@@ -260,7 +274,7 @@ async def test_delete_account_db_step_then_post_commit_lockout():
 
 
 async def test_finish_deletion_survives_avatar_storage_failure():
-    # 사진 삭제 실패가 예외로 새면 워커가 외부 토큰 철회를 넘기지 못한다 — 기록만 하고 끝낸다.
+    # 사진 파일은 고아 정리가 지운다 — 실패해도 기록만 하고 끝낸다.
     class _Down(_Storage):
         async def remove(self, key):
             raise StorageUnavailableException("r2 timeout")
@@ -272,19 +286,16 @@ async def test_finish_deletion_survives_avatar_storage_failure():
     assert sessions.revoked == ["usr_p"] and marker.marked == ["usr_p"]
 
 
-async def test_finish_task_revokes_even_when_avatar_storage_cannot_be_built(monkeypatch):
-    # 저장소를 만들다 실패해도(잘못된 접속 정보) 표식·세션 폐기·외부 토큰 철회는 해야 한다.
+async def test_finish_task_works_even_when_avatar_storage_cannot_be_built(monkeypatch):
+    # 저장소를 만들다 실패해도(잘못된 접속 정보) 표식·세션 폐기는 해야 한다.
     from contextlib import asynccontextmanager
 
     from app.shared.infrastructure.config.storage import StorageConfig
     from app.worker.tasks import account_cleanup as task_mod
 
-    sessions, marker, dispatched = _Sessions(), _Marker(), []
+    sessions, marker = _Sessions(), _Marker()
 
     class _Redis:
-        async def delete(self, *keys):
-            pass
-
         async def aclose(self):
             pass
 
@@ -322,15 +333,8 @@ async def test_finish_task_revokes_even_when_avatar_storage_cannot_be_built(monk
     monkeypatch.setattr(task_mod, "AuthTokenCache", lambda *a: None)
     monkeypatch.setattr(task_mod, "SessionService", lambda *a: sessions)
     monkeypatch.setattr(task_mod, "RedisDeletedAccountMarker", lambda *a: marker)
-    monkeypatch.setattr(
-        task_mod.revoke_account_tokens_task,
-        "apply_async",
-        lambda args, queue: dispatched.append(args),
-    )
-
-    await task_mod.finish_account_deletion_task.run("usr_p", "old.webp", "ref1")
+    await task_mod.finish_account_deletion_task.run("usr_p", "old.webp")
     assert sessions.revoked == ["usr_p"] and marker.marked == ["usr_p"]
-    assert dispatched == [["ref1"]]
 
 
 async def test_local_avatar_remove_translates_os_errors(tmp_path):

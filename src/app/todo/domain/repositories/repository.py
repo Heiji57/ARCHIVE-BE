@@ -84,6 +84,7 @@ class ITodoRepository(ABC):
         user_id: str,
         *,
         overdue_before: str | None = None,
+        overdue_since: str | None = None,
         due_from: str | None = None,
         due_to: str | None = None,
         push_status: str | None = None,
@@ -126,8 +127,12 @@ class ITodoRepository(ABC):
     async def find_trashed(self, id: str, user_id: str) -> Todo | None: ...
 
     @abstractmethod
-    async def restore(self, id: str, user_id: str) -> None:
-        """시리즈면 예외 row 까지. Google 연동 흔적은 비운다(지울 때 Google 일정을 지웠으므로)."""
+    async def restore(self, id: str, user_id: str, *, keep_link: bool = False) -> None:
+        """시리즈면 예외 row 까지. Google 연동 흔적은 비운다(지울 때 Google 일정을 지웠으므로).
+
+        `keep_link`: Google 일정이 아직 그대로다 — 연결을 두고, 앱에서 만든 할 일은 지우기 전에
+        못 보낸 수정이 있을 수 있어 다시 보내기 대기로, 가져온 일정은 그대로 '연동됨' 으로 둔다
+        (다시 보내면 Google 에만 있는 참석자·장소를 덮어쓴다). 지울 때 연동 중이던 행만."""
         ...
 
     @abstractmethod
@@ -252,6 +257,12 @@ class ITodoRepository(ABC):
     ) -> bool:
         """콘텐츠 push 성공 반영 — status='synced', google_event_id 세팅, 나머지 정리.
         attempt_id 가드. affected=0(재claim/사용자 편집으로 상태 변경)이면 False."""
+        ...
+
+    @abstractmethod
+    async def is_linked_to(self, todo_id: str, user_id: str, google_event_id: str) -> bool:
+        """할 일(휴지통 포함)이 지금 이 일정에 이어져 있는지 — 다른 push 의 확정과 겹치지 않게
+        행을 잠그고 본다."""
         ...
 
     @abstractmethod

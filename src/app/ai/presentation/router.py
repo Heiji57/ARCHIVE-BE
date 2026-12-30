@@ -15,9 +15,11 @@ from app.ai.application.use_cases.conversations import ConversationsUseCase, Pos
 from app.ai.application.use_cases.learning import ResetLearningUseCase
 from app.ai.application.use_cases.proposals import ProposalsUseCase
 from app.ai.application.use_cases.suggestions import (
+    ApplySuggestionsBatchUseCase,
     ApplySuggestionUseCase,
     DismissSuggestionUseCase,
     GetSuggestionsUseCase,
+    UndoSuggestionsBatchUseCase,
     UndoSuggestionUseCase,
 )
 from app.ai.application.use_cases.usage import GetAiUsageUseCase
@@ -27,17 +29,20 @@ from app.ai.presentation.requests.requests import (
     AddMemoryRequest,
     ApplyProposalRequest,
     ApplySuggestionRequest,
+    ApplySuggestionsBatchRequest,
     CreateConversationRequest,
     CreateScheduleRequest,
     DismissSuggestionRequest,
     PatchAiSettingsRequest,
     PostMessageRequest,
+    UndoSuggestionsBatchRequest,
     UpdateScheduleRequest,
 )
 from app.ai.presentation.responses.responses import (
     AiSettingsResponse,
     AiUsageResponse,
     ApplySuggestionResponse,
+    ApplySuggestionsBatchResponse,
     ConversationResponse,
     MemoryResponse,
     MessageResponse,
@@ -45,6 +50,7 @@ from app.ai.presentation.responses.responses import (
     ScheduleResponse,
     SuggestionResponse,
     UndoProposalResponse,
+    UndoSuggestionsBatchResponse,
 )
 from app.shared.domain.context.user_context import UserContext
 from app.shared.infrastructure.auth.jwt import get_current_user
@@ -106,6 +112,38 @@ async def dismiss_suggestion(
     """넘기기. 본문 `{reason}`(선택) — not_now | not_needed | wrong_time, 학습 무게만 바꾼다."""
     s = await use_case.execute(current_user.id, suggestion_id, body.reason if body else None)
     return ApiResponse.ok(SuggestionResponse.from_entity(s))
+
+
+@router.post(
+    "/suggestions/apply-batch", response_model=ApiResponse[ApplySuggestionsBatchResponse]
+)
+async def apply_suggestions_batch(
+    body: ApplySuggestionsBatchRequest,
+    use_case: FromDishka[ApplySuggestionsBatchUseCase],
+    current_user: UserContext = Depends(get_current_user),
+) -> ApiResponse[ApplySuggestionsBatchResponse]:
+    """여러 추천에 같은 행동을 한 트랜잭션으로 — 하나라도 실패하면 전부 되돌린다."""
+    applied = await use_case.execute(current_user.id, body.suggestion_ids, body.action_code)
+    return ApiResponse.ok(
+        ApplySuggestionsBatchResponse(
+            suggestions=[SuggestionResponse.from_entity(s) for s in applied],
+            todo_ids=[(s.applied or {}).get("todo_id", s.todo_id) for s in applied],
+        )
+    )
+
+
+@router.post("/suggestions/undo-batch", response_model=ApiResponse[UndoSuggestionsBatchResponse])
+async def undo_suggestions_batch(
+    body: UndoSuggestionsBatchRequest,
+    use_case: FromDishka[UndoSuggestionsBatchUseCase],
+    current_user: UserContext = Depends(get_current_user),
+) -> ApiResponse[UndoSuggestionsBatchResponse]:
+    undone = await use_case.execute(current_user.id, body.suggestion_ids)
+    return ApiResponse.ok(
+        UndoSuggestionsBatchResponse(
+            suggestions=[SuggestionResponse.from_entity(s) for s in undone]
+        )
+    )
 
 
 @router.delete("/learning", response_model=ApiResponse[None])

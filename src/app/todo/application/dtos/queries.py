@@ -48,3 +48,4 @@ class GetTodosFilteredQuery:
     today: str | None = (
         None  # overdue 기준일을 직접 줄 때(호출자가 이미 "오늘"을 정함) — 없으면 tz 의 오늘
     )
+    overdue_since: str | None = None  # overdue 중 마감(없으면 날짜)이 이 날 이후인 것만

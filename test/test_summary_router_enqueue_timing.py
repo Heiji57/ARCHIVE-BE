@@ -72,6 +72,25 @@ async def test_pending_result_schedules_task_via_background_tasks() -> None:
     assert kwargs["priority"] == 9
 
 
+async def test_regeneration_starts_after_the_request_commits() -> None:
+    """기존 행을 다시 만들 때 워커가 먼저 돌면 옛 COMPLETED 를 보고 끝난다 — 늦게 시작한다."""
+    delays = []
+    for updated_at in (None, _NOW):
+        background_tasks = _FakeBackgroundTasks()
+        summary = _summary(SummaryStatus.PENDING)
+        summary.updated_at = updated_at
+        await generate_summary(
+            use_case=_StubUseCase(summary),
+            background_tasks=background_tasks,
+            current_user=UserContext(id="usr_1", email="test@example.com"),
+            summary_type="monthly",
+            period_start="2026-08-01",
+            force=True,
+        )
+        delays.append(background_tasks.calls[0][2]["countdown"])
+    assert delays == [None, 3]
+
+
 async def test_already_completed_result_does_not_schedule_task() -> None:
     background_tasks = _FakeBackgroundTasks()
     use_case = _StubUseCase(_summary(SummaryStatus.COMPLETED))

@@ -328,57 +328,35 @@ async def test_push_rate_limited_does_not_consume_retry_budget(monkeypatch):
         def __init__(self, api_client) -> None:
             pass
 
-        async def push_one(self, access_token, todo):
+        async def push_one(self, access_token, todo, deleting):
             raise CalendarRateLimitedException("429")
 
     class _Redis:
         async def publish(self, channel, message):
             pass
 
+    class _Deletes:
+        def __init__(self, session) -> None:
+            pass
+
+        async def cancel_by_todo(self, user_id, todo_id):
+            return False
+
+        async def pending_event_ids(self, user_id):
+            return set()
+
     monkeypatch.setattr(push, "TodoRepository", _Repo)
+    monkeypatch.setattr(push, "CalendarDeleteOutboxRepository", _Deletes)
     monkeypatch.setattr(push, "CalendarPushService", _RateLimitedService)
-    todo = SimpleNamespace(id="todo_1", sync_attempt_id="att", push_retry_count=2)
+    todo = SimpleNamespace(
+        id="todo_1", sync_attempt_id="att", push_retry_count=2,
+        push_intent="push", master_google_event_id=None,
+    )
 
     await push._process_claimed(_Factory(), None, _Redis(), "usr_1", [todo], "tok")
     assert recorded["retry_count"] == 2, (
         "속도 제한으로 retry_count 가 올라가면 push 를 영구 포기한다"
     )
-
-
-async def test_delete_event_task_retries_on_unavailable(monkeypatch):
-    """예전 `autoretry_for` 는 celery_aio_pool 의 async task 에서 작동하지 않았다."""
-    import app.worker.tasks.push_calendars as push
-
-    retried: list = []
-
-    async def token(*a, **kw):
-        return "tok"
-
-    class _Client:
-        def __init__(self, cfg) -> None:
-            pass
-
-        async def delete_event(self, token, gid):
-            raise CalendarApiUnavailableException("503")
-
-        async def close(self):
-            pass
-
-    class _RetryScheduledError(Exception):
-        pass
-
-    def fake_retry(*, exc=None, countdown=None, **kw):
-        retried.append(exc)
-        raise _RetryScheduledError
-
-    monkeypatch.setattr(push, "_acquire_access_token", token)
-    monkeypatch.setattr(push, "GoogleCalendarApiClient", _Client)
-    monkeypatch.setattr(push, "get_worker_session_factory", lambda: None)
-    monkeypatch.setattr(push.delete_calendar_event_task, "retry", fake_retry)
-
-    with pytest.raises(_RetryScheduledError):
-        await push.delete_calendar_event_task.run("usr_1", "gid_1")
-    assert len(retried) == 1 and isinstance(retried[0], CalendarApiUnavailableException)
 
 
 # ── GitHub 연결 상태: 코드 버그를 "연결 끊김" 으로 위장하지 않는다 ─────────────

@@ -148,13 +148,18 @@ class LearningService:
             else None
         )
         if after.status == "done" and before.status != "done":
-            started = after.start_time.astimezone(at.tz).hour if after.start_time else None
+            hour: int | None = None
+            if after.start_time:
+                hour = after.start_time.astimezone(at.tz).hour
+            elif after.date_key == at.day:
+                hour = at.local.hour
+            # 지난 날짜의 시각 없는 일은 언제 했는지 모른다 — 체크한 시각을 배우지 않는다.
             await self.record(
                 user_id,
                 "todo_done",
                 at,
                 {
-                    "hour": started if started is not None else at.local.hour,
+                    "hour": hour,
                     "minutes": minutes,
                     "tag": tag,
                     "day": at.day,

@@ -19,12 +19,21 @@ class TodoDeleteOutcome:
     """삭제 후 라우터가 enqueue 해야 할 캘린더 task 신호.
 
     delete_google_event_id: best-effort 단건 삭제 대상(전체/슬롯 삭제 시).
+    delete_event_of_todo_id: 연동 중인데 일정 id 가 아직 없는 할 일 — 첫 push 가 일정을 이미
+    만들었을 수 있어(응답 유실·워커 종료) 이 할 일이 만든 일정을 찾아 지워야 한다.
     push_todo_id: 재푸시(재동기화) 대상 todo id — "following" 으로 시리즈의
     until 만 truncate 됐을 때, 단축된 RRULE 을 Google 에 반영하려면 삭제가
     아니라 push 가 필요하다.
     """
     delete_google_event_id: str | None = None
+    delete_event_of_todo_id: str | None = None
     push_todo_id: str | None = None
+
+
+def _delete_event_of(todo: Todo) -> TodoDeleteOutcome:
+    if todo.google_event_id is None and todo.calendar_push_status is not None:
+        return TodoDeleteOutcome(delete_event_of_todo_id=todo.id)
+    return TodoDeleteOutcome(delete_google_event_id=todo.google_event_id)
 
 
 class DeleteTodoUseCase:
@@ -71,14 +80,12 @@ class DeleteTodoUseCase:
                         master, todo.original_date_key or todo.date_key, user_id
                     )
             # "this" — exception row 자체 삭제
-            gid = todo.google_event_id
             await self._todo_repo.delete(todo.id, user_id)
-            return TodoDeleteOutcome(delete_google_event_id=gid)
+            return _delete_event_of(todo)
 
         # 일반(비반복) todo — 휴지통으로(30일 뒤 worker.purge_trash 가 완전히 지운다)
-        gid = todo.google_event_id
         await self._todo_repo.soft_delete(todo_id, user_id)
-        return TodoDeleteOutcome(delete_google_event_id=gid)
+        return _delete_event_of(todo)
 
     # ── 가상 인스턴스 삭제 ──────────────────────────────────────────────────────
 
@@ -142,9 +149,8 @@ class DeleteTodoUseCase:
 
     async def _delete_all(self, master: Todo, user_id: str) -> TodoDeleteOutcome:
         # 시리즈 전체 = base + 예외 row 를 함께 휴지통으로(복원도 함께).
-        gid = master.google_event_id
         await self._todo_repo.soft_delete(master.id, user_id, with_series=True)
-        return TodoDeleteOutcome(delete_google_event_id=gid)
+        return _delete_event_of(master)
 
     # ── "following" — 해당 슬롯 이후 삭제 ─────────────────────────────────────
 

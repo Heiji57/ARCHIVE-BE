@@ -9,15 +9,13 @@ API 로직은 `CalendarPushService` 에 위임한다. 3단계 구조:
 
 claim 과 finalize 를 짧은 개별 트랜잭션으로 분리해 Google HTTP 호출 동안 DB 락을
 잡지 않는다. finalize 가 race 로 0행이면(상태 변경됨) 이번에 새로 만든 이벤트만
-orphan 정리한다.
+삭제 outbox 에 적어 정리한다.
 """
 import json
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import structlog
-from celery import Task
-from celery.utils.time import get_exponential_backoff_interval
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -46,14 +44,14 @@ from app.shared.infrastructure.config.settings import get_settings
 from app.todo.domain.models.todo import Todo
 from app.todo.domain.models.value_objects import TaskStatus
 from app.todo.domain.utils.recurrence import build_gcal_instance_id
+from app.todo.infrastructure.persistence.repositories.calendar_delete_outbox_repo import (
+    CalendarDeleteOutboxRepository,
+)
 from app.todo.infrastructure.persistence.repositories.todo_repo import TodoRepository
 from app.worker.celery_app import celery_app
 from app.worker.db import get_worker_session_factory
 
 _log = structlog.get_logger(__name__)
-
-_DELETE_RETRY_BACKOFF_FACTOR = 2
-_DELETE_RETRY_BACKOFF_MAX_SECONDS = 300
 
 
 async def _publish_todo_sync_event(
@@ -126,9 +124,7 @@ async def _mark_needs_reauth(
 
 async def _finalize(
     factory: async_sessionmaker[AsyncSession],
-    api_client: GoogleCalendarApiClient,
     redis: Redis,
-    access_token: str,
     user_id: str,
     todo: Todo,
     attempt_id: str,
@@ -137,13 +133,26 @@ async def _finalize(
     relinked: list[Todo] = []
     async with factory.begin() as session:
         repo = TodoRepository(session)
+        deletes = CalendarDeleteOutboxRepository(session)
         if outcome.kind == "delete_success":
             affected = await repo.finalize_delete_success(todo.id, user_id, attempt_id)
+            if affected and todo.google_event_id is None:
+                # 일정 id 를 받기 전에 연동을 풀었다 — 첫 push 가 이미 만들었을 수 있다.
+                await deletes.add_by_todo(user_id, todo.id)
         else:  # push_success
             assert outcome.result_gid is not None
             affected = await repo.finalize_push_success(
                 todo.id, user_id, attempt_id, outcome.result_gid
             )
+            if affected:
+                # 앞선 push 가 정리하려고 적어 둔 일정을 이 push 가 이어 붙였다 — 지우지 않는다.
+                await deletes.cancel(user_id, outcome.result_gid)
+            elif outcome.newly_created and not await repo.is_linked_to(
+                todo.id, user_id, outcome.result_gid
+            ):
+                # 보내는 사이 할 일을 지우거나 고쳤다 — 방금 만든 일정은 주인이 없다. 그 사이
+                # 다음 push 가 이어 붙였으면(is_linked_to) 남긴다.
+                await deletes.add(user_id, outcome.result_gid, after_push=True)
             # 시리즈 base 가 새 Google 일정이 됐다(되살린 뒤 첫 push, Google 에서 지워져 다시
             # 만듦 등) — 새 일정의 RRULE 은 모든 회차를 다시 보여 주므로 예외 row 를 새 gid 에
             # 다시 잇는다(취소 회차는 지우고, 옮긴 회차는 instance PATCH).
@@ -151,24 +160,12 @@ async def _finalize(
                 relinked = await repo.relink_series_exceptions(
                     todo.id, user_id, outcome.result_gid
                 )
-    _reapply_series_exceptions(user_id, outcome.result_gid, relinked)
-    # finalize race(상태 변경됨) + 이번에 새로 만든 이벤트 → orphan(중복) 정리.
-    if (
-        not affected
-        and outcome.kind == "push_success"
-        and outcome.newly_created
-        and outcome.result_gid
-    ):
-        try:
-            await api_client.delete_event(access_token, outcome.result_gid)
-        except (CalendarApiUnavailableException, CalendarReauthRequiredException):
-            # best-effort 정리 — 실패하면 Google 에 orphan 이벤트가 남는다(수용).
-            _log.warning(
-                "calendar.push.orphan_cleanup_failed",
-                user_id=user_id,
-                gid=outcome.result_gid,
-                exc_info=True,
-            )
+                await _delete_cancelled_instances(
+                    deletes, user_id, outcome.result_gid, relinked
+                )
+    for exc in relinked:  # 커밋 뒤에 — 옮기거나 고친 회차는 instance PATCH push 로 보낸다.
+        if exc.status != TaskStatus.CANCELLED:
+            push_calendar_event_task.delay(user_id, exc.id)
     if affected:
         if outcome.kind == "delete_success":
             await _publish_todo_sync_event(
@@ -182,24 +179,17 @@ async def _finalize(
             )
 
 
-def _reapply_series_exceptions(
-    user_id: str, master_gid: str | None, relinked: list[Todo]
+async def _delete_cancelled_instances(
+    outbox: CalendarDeleteOutboxRepository, user_id: str, master_gid: str, relinked: list[Todo]
 ) -> None:
-    """다시 이은 예외 row 를 새 시리즈 일정에 반영한다 — 커밋 뒤에 enqueue.
-
-    취소한 회차는 그 instance 를 지우고(`DELETE /todos/{id}?scope=this` 와 같은 삭제 task),
-    옮기거나 고친 회차는 instance PATCH push 로 보낸다.
-    """
+    """새 시리즈 일정은 취소한 회차도 다시 보여 준다 — 그 instance 를 지우게 outbox 에 적는다
+    (`DELETE /todos/{id}?recurrenceScope=this` 와 같은 삭제). 다시 잇기와 같은 트랜잭션."""
     for exc in relinked:
         if exc.status == TaskStatus.CANCELLED:
-            if master_gid is None:
-                continue
-            instance_id = build_gcal_instance_id(
-                master_gid, exc.original_start_time, exc.original_date_key
+            await outbox.add(
+                user_id,
+                build_gcal_instance_id(master_gid, exc.original_start_time, exc.original_date_key),
             )
-            delete_calendar_event_task.delay(user_id, instance_id)
-        else:
-            push_calendar_event_task.delay(user_id, exc.id)
 
 
 async def _finalize_failure(
@@ -245,9 +235,26 @@ async def _process_claimed(
             repo = TodoRepository(session)
             if not await repo.heartbeat_push(todo.id, user_id, attempt_id):
                 continue
+            deletes = CalendarDeleteOutboxRepository(session)
+            if todo.push_intent != "delete" and todo.master_google_event_id:
+                # 지웠던 회차를 다시 고쳤다 — 아직 안 지운 그 회차의 삭제가 뒤늦게 돌아
+                # 방금 보낸 것을 지우지 않게 취소한다.
+                await deletes.cancel(
+                    user_id,
+                    build_gcal_instance_id(
+                        todo.master_google_event_id,
+                        todo.original_start_time,
+                        todo.original_date_key,
+                    ),
+                )
+            if todo.push_intent != "delete":
+                # 지웠다 되살렸거나 연동을 풀었다 다시 켰다 — 이 할 일의 일정을 찾아 지우려던
+                # 것을 취소한다. 이미 만들어진 일정은 아래 push 가 찾아 이어 붙인다.
+                await deletes.cancel_by_todo(user_id, todo.id)
+            deleting = await deletes.pending_event_ids(user_id)
 
         try:
-            outcome = await push_service.push_one(access_token, todo)
+            outcome = await push_service.push_one(access_token, todo, deleting)
         except CalendarReauthRequiredException:
             raise  # 사이클 중단 — 남은 항목은 이후 재claim
         except CalendarRateLimitedException:
@@ -276,9 +283,7 @@ async def _process_claimed(
             await _finalize_failure(factory, redis, user_id, todo, attempt_id)
             continue
 
-        await _finalize(
-            factory, api_client, redis, access_token, user_id, todo, attempt_id, outcome
-        )
+        await _finalize(factory, redis, user_id, todo, attempt_id, outcome)
 
 
 async def run_batch_push(
@@ -362,47 +367,3 @@ async def push_calendar_event_task(user_id: str, todo_id: str) -> None:
     finally:
         await api_client.close()
         await redis.aclose()
-
-
-@celery_app.task(
-    name="worker.delete_calendar_event",
-    bind=True,
-    # 일시 장애는 본문에서 self.retry(). `autoretry_for` 는 celery_aio_pool 의 async task 에
-    # 작동하지 않는다 (generate_summary 의 SummaryRowNotYetVisibleError docstring 참고).
-    max_retries=5,
-)
-async def delete_calendar_event_task(self: Task, user_id: str, google_event_id: str) -> None:
-    """best-effort Google 이벤트 삭제 — 전체 todo 삭제(DELETE /todos/{id}) 시 enqueue.
-
-    todo 행은 이미 삭제됐으므로 push 상태 추적 없이 fire-and-forget. 일시 장애는
-    self.retry(), 404 는 멱등 성공. 재시도 소진 시 orphan 은 수용 — 원본 예외로 태스크가
-    실패해 celery.app.trace 의 error 로그로 남는다.
-    """
-    settings = get_settings()
-    factory = get_worker_session_factory()
-    api_client = GoogleCalendarApiClient(settings.google_calendar)
-    try:
-        now = datetime.now(timezone.utc)
-        try:
-            access_token = await _acquire_access_token(factory, api_client, user_id, now)
-            if access_token is None:
-                return
-            await api_client.delete_event(access_token, google_event_id)
-        except CalendarReauthRequiredException:
-            # 재연결 필요 상태 — 삭제 불가. best-effort 이므로 orphan 수용.
-            _log.warning(
-                "calendar.delete_event.reauth_required",
-                user_id=user_id,
-                gid=google_event_id,
-            )
-        except CalendarApiUnavailableException as e:
-            # 일시 장애·속도 제한 — 재시도. 소진 시 원본 예외로 태스크 실패(orphan 수용).
-            countdown = get_exponential_backoff_interval(
-                factor=_DELETE_RETRY_BACKOFF_FACTOR,
-                retries=self.request.retries,
-                maximum=_DELETE_RETRY_BACKOFF_MAX_SECONDS,
-                full_jitter=True,
-            )
-            raise self.retry(exc=e, countdown=countdown) from e
-    finally:
-        await api_client.close()

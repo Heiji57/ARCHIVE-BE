@@ -32,13 +32,13 @@ class GenerateDigestUseCase:
             raise TopicNotFoundException()
 
         existing = await self._digest_repo.find_by_topic(cmd.topic_id, cmd.user_id)
-        if existing is not None and existing.status == DigestStatus.IN_PROGRESS:
+        now = datetime.now(timezone.utc)
+        if existing is not None and existing.is_running(now):
             raise DigestAlreadyInProgressException()
 
         # 여기부터는 반드시 생성 작업이 큐에 들어간다 — 409 충돌은 세지 않는다.
         await self._rate_limiter.check_and_record(cmd.user_id)
 
-        now = datetime.now(timezone.utc)
         if existing is not None:
             # Reset to pending so the worker can pick it up
             await self._digest_repo.update_status(existing.id, DigestStatus.PENDING)

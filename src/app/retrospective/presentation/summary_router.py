@@ -41,6 +41,7 @@ router = APIRouter(prefix="/summaries", tags=["summaries"], route_class=DishkaRo
 
 _VALID_SUMMARY_TYPES = {"weekly", "monthly", "annual"}
 _SSE_TIMEOUT = 300  # 5분
+REGENERATE_START_DELAY_SECONDS = 3
 
 
 @router.post(
@@ -84,6 +85,10 @@ async def generate_summary(
             args=[summary.id, current_user.id],
             queue="ai_tasks",
             priority=9,
+            # 다시 만들기(updated_at 이 있는 기존 행)는 워커가 먼저 돌면 옛 '완성' 상태를 보고
+            # 조용히 끝나 PENDING 에 멈춘다 — 커밋이 끝날 만큼 늦게 시작한다. 새 행은 안 보이면
+            # 워커가 다시 시도하므로 기다리지 않는다.
+            countdown=REGENERATE_START_DELAY_SECONDS if summary.updated_at else None,
         )
 
     return ApiResponse.accepted(SummaryResponse.from_entity(summary))

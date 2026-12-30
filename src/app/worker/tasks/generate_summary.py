@@ -26,7 +26,11 @@ from app.retrospective.domain.exceptions.exceptions import (
     SummaryAlreadyInProgressException,
     SummaryInvalidStateException,
 )
-from app.retrospective.domain.models.value_objects import SummaryContent, SummaryType
+from app.retrospective.domain.models.value_objects import (
+    SummaryContent,
+    SummaryStatus,
+    SummaryType,
+)
 from app.retrospective.infrastructure.ai.gemini_client import GeminiSummaryClient
 from app.retrospective.infrastructure.ai.strategies import get_strategy
 from app.retrospective.infrastructure.persistence.repositories.retro_summary_repo import (
@@ -182,8 +186,13 @@ async def generate_summary_task(
 
             try:
                 summary.mark_in_progress()
-            except (SummaryAlreadyInProgressException, SummaryInvalidStateException):
-                return  # 중복 또는 이미 완료 — silent skip
+            except SummaryAlreadyInProgressException:
+                # 중복 실행 방어. 단 self.retry() 로 다시 온 실행은 직전 시도가 IN_PROGRESS 로
+                # 남겨 둔 자기 자신이다 — 막으면 재시도가 즉시 끝나 영구 IN_PROGRESS.
+                if self.request.retries == 0:
+                    return
+            except SummaryInvalidStateException:
+                return  # 이미 완료 — silent skip
 
             await summary_repo.save(summary)
             summary_type_cached = summary.summary_type
@@ -306,6 +315,8 @@ async def generate_summary_task(
         async with factory.begin() as session:
             summary_repo = RetroSummaryRepository(session)
             summary = await summary_repo.find_by_id(summary_id, user_id)
+            if summary is not None and summary.status == SummaryStatus.COMPLETED:
+                raise  # 겹쳐 돈 다른 실행이 이미 완성했다 — 실패로 덮거나 알리지 않는다.
             if summary is not None:
                 summary.fail()
                 await summary_repo.save(summary)
