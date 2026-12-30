@@ -71,16 +71,6 @@ def get_weeks_in_month(year: int, month: int) -> list[tuple[date, date]]:
     return weeks_owned_by_month(year, month)
 
 
-def get_months_in_year(year: int) -> list[tuple[date, date]]:
-    """Return all 12 (first_day, last_day) month periods in the given year."""
-    months = []
-    for month in range(1, 13):
-        first_day = date(year, month, 1)
-        last_day = date(year, month, calendar.monthrange(year, month)[1])
-        months.append((first_day, last_day))
-    return months
-
-
 def week_of_month(d: date, week_start: WeekStart = "mon") -> tuple[int, int, int]:
     """date가 속한 주의 (소유 year, 소유 month, 주차 번호).
 

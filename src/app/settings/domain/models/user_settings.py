@@ -16,9 +16,9 @@ from app.settings.domain.models.preferences import (
 class UserSettings:
     user_id: str
     locale: str = "ko"
-    auto_summary_weekly: bool = False
-    auto_summary_monthly: bool = False
-    auto_summary_yearly: bool = False
+    auto_summary_weekly: bool = True
+    auto_summary_monthly: bool = True
+    auto_summary_yearly: bool = True
     notification_retention_days: int = 30
     # 신규 todo 생성 시 기본으로 Google Calendar 에 push 할지(생성 기본값 전용 —
     # 이미 연동된 todo 를 소급 변경하지 않는다). 사이드바에서 개별 override 가능.

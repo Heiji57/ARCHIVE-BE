@@ -304,6 +304,13 @@ class ITodoRepository(ABC):
         ...
 
     @abstractmethod
+    async def find_occurrences_by_date_range(
+        self, user_id: str, from_date: str, to_date: str
+    ) -> list[Todo]:
+        """지금 날짜(date_key)가 기간 안인 반복 회차(exception row) — 옮겨 온 회차도 든다."""
+        ...
+
+    @abstractmethod
     async def find_masters_overlapping(
         self, user_id: str, from_date: str, to_date: str
     ) -> list[Todo]:
