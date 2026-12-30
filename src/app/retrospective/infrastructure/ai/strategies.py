@@ -4,6 +4,9 @@
 - MONTHLY·ANNUAL : DailyRecordsStrategy — 날마다 일일 회고, 회고가 없는 날은 그날의
             (IN_PROGRESS or DONE) todo. 하위 요약은 읽지 않는다.
 
+공통: 사용자가 쓴 것이 없는 회고(`is_written`)는 없는 것으로 본다.
+반복 todo 는 손댄 회차와 첫 회차만 든다.
+
 모든 build_prompt 는 `user_template` 과 `locale` 을 인자로 받는다. 출력 언어는
 prompt_builder 의 `_language_for_prompt`(콘텐츠 우선, locale 보조) 가 결정한다.
 
@@ -25,6 +28,7 @@ from app.google_calendar.infrastructure.persistence.repositories.calendar_event_
 from app.retrospective.domain.models.journal_entry import JournalEntry
 from app.retrospective.domain.models.retro_summary import RetroSummary
 from app.retrospective.domain.models.value_objects import RetroType, SummaryType
+from app.retrospective.domain.utils.written_entry import is_written
 from app.retrospective.infrastructure.ai.prompt_builder import (
     CalendarEventInput,
     build_prompt_annual,
@@ -33,6 +37,9 @@ from app.retrospective.infrastructure.ai.prompt_builder import (
 )
 from app.retrospective.infrastructure.persistence.repositories.journal_entry_repo import (
     JournalEntryRepository,
+)
+from app.retrospective.infrastructure.persistence.repositories.retro_template_repo import (
+    RetroTemplateRepository,
 )
 from app.todo.domain.models.todo import Todo
 from app.todo.domain.models.value_objects import TaskStatus
@@ -79,26 +86,70 @@ async def _fetch_calendar_inputs(
 SOURCE_TODO_STATUSES = (TaskStatus.IN_PROGRESS, TaskStatus.DONE)
 
 
+async def find_written_entries(
+    entry_repo: JournalEntryRepository,
+    template_repo: RetroTemplateRepository,
+    user_id: str,
+    start: date,
+    end: date,
+) -> list[JournalEntry]:
+    """기간의 회고 중 사용자가 쓴 것이 있는 것."""
+    entries = await entry_repo.find_by_period(user_id, start, end)
+    if not entries:
+        return []
+    templates = [t.content for t in await template_repo.find_by_user(user_id)]
+    return [e for e in entries if is_written(e.content, templates)]
+
+
+async def find_source_todos(
+    todo_repo: TodoRepository, user_id: str, start: date, end: date
+) -> list[Todo]:
+    """기간의 진행 중·완료 할 일 — 일반 할 일과 반복 할 일.
+
+    반복 할 일은 저장된 것만 센다: 사용자가 손댄 회차(exception row, 지금 날짜 기준)와 시리즈
+    원본의 첫 회차. 손대지 않은 가상 회차는 원본의 상태를 물려받을 뿐이라(완료한 할 일을 반복으로
+    바꾸면 앞으로의 회차가 모두 완료로 보인다) 한 일로 치지 않는다.
+    """
+    first, last = start.isoformat(), end.isoformat()
+    todos = [
+        *await todo_repo.find_by_date_range(user_id, first, last),
+        *await todo_repo.find_occurrences_by_date_range(user_id, first, last),
+    ]
+    bases = [
+        b
+        for b in await todo_repo.find_masters_overlapping(user_id, first, last)
+        if b.status in SOURCE_TODO_STATUSES and first <= b.date_key <= last
+    ]
+    if bases:
+        # 첫 회차를 고치거나 취소했으면 원본 대신 그 회차(위에서 읽었다)를 따른다.
+        replaced = {
+            (e.series_id, e.original_date_key)
+            for e in await todo_repo.find_exceptions_batch(
+                user_id, [b.id for b in bases], first, last
+            )
+        }
+        todos += [b for b in bases if (b.id, b.date_key) not in replaced]
+    return sorted(
+        (t for t in todos if t.status in SOURCE_TODO_STATUSES), key=lambda t: t.date_key
+    )
+
+
 async def find_daily_records(
     entry_repo: JournalEntryRepository,
     todo_repo: TodoRepository,
+    template_repo: RetroTemplateRepository,
     user_id: str,
     start: date,
     end: date,
 ) -> tuple[list[JournalEntry], list[Todo]]:
     """월간·연간의 소스 (일일 회고, 회고가 없는 날의 할 일) — 자동 dispatcher 의 빈 기간 판정도
-    같은 기준을 쓴다. 본문이 공백뿐인 회고는 없는 것으로 본다. 조회는 기간당 한 번씩이다.
+    같은 기준을 쓴다. 조회는 기간당 한 번씩이다.
     """
-    retros = [
-        e
-        for e in await entry_repo.find_by_period(user_id, start, end)
-        if e.retro_type == RetroType.DAILY and e.content.strip()
-    ]
+    written = await find_written_entries(entry_repo, template_repo, user_id, start, end)
+    retros = [e for e in written if e.retro_type == RetroType.DAILY]
     retro_days = {e.date_key for e in retros}
-    todos = await todo_repo.find_by_date_range(user_id, start.isoformat(), end.isoformat())
-    return retros, [
-        t for t in todos if t.status in SOURCE_TODO_STATUSES and t.date_key not in retro_days
-    ]
+    todos = await find_source_todos(todo_repo, user_id, start, end)
+    return retros, [t for t in todos if t.date_key not in retro_days]
 
 
 class SummaryStrategy(ABC):
@@ -131,20 +182,16 @@ class EntriesAndTodosStrategy(SummaryStrategy):
         entry_repo = JournalEntryRepository(session)
         todo_repo = TodoRepository(session)
 
-        entries = await entry_repo.find_by_period(
-            summary.user_id, summary.period_start, summary.period_end
-        )
-
-        # TodoRepository.find_by_date_range 는 YYYY-MM-DD 문자열을 받는다.
-        todos_raw = await todo_repo.find_by_date_range(
+        entries = await find_written_entries(
+            entry_repo,
+            RetroTemplateRepository(session),
             summary.user_id,
-            summary.period_start.isoformat(),
-            summary.period_end.isoformat(),
+            summary.period_start,
+            summary.period_end,
         )
-        todos = [
-            t for t in todos_raw
-            if t.status in SOURCE_TODO_STATUSES
-        ]
+        todos = await find_source_todos(
+            todo_repo, summary.user_id, summary.period_start, summary.period_end
+        )
         if not entries and not todos:
             return None
 
@@ -171,6 +218,7 @@ class DailyRecordsStrategy(SummaryStrategy):
         retros, todos = await find_daily_records(
             JournalEntryRepository(session),
             TodoRepository(session),
+            RetroTemplateRepository(session),
             summary.user_id,
             summary.period_start,
             summary.period_end,

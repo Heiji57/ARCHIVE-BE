@@ -78,6 +78,19 @@ def _patch_repos(monkeypatch, *, entries=(), todos=()):
         async def find_by_date_range(self, user_id, start, end):
             return [t for t in todos if start <= t.date_key <= end]
 
+        async def find_occurrences_by_date_range(self, user_id, start, end):
+            return []
+
+        async def find_masters_overlapping(self, user_id, start, end):
+            return []
+
+    class _TemplateRepo:
+        def __init__(self, session) -> None:
+            pass
+
+        async def find_by_user(self, user_id):
+            return []
+
     async def calendar(session, summary):
         return [
             SimpleNamespace(date_key="2026-08-25", title="팀 회의", time_range=None, location=None)
@@ -85,6 +98,7 @@ def _patch_repos(monkeypatch, *, entries=(), todos=()):
 
     monkeypatch.setattr(strategies_module, "JournalEntryRepository", _EntryRepo)
     monkeypatch.setattr(strategies_module, "TodoRepository", _TodoRepo)
+    monkeypatch.setattr(strategies_module, "RetroTemplateRepository", _TemplateRepo)
     monkeypatch.setattr(strategies_module, "_fetch_calendar_inputs", calendar)
 
 

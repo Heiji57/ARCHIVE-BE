@@ -15,7 +15,8 @@
 하나만.
 
 가입 전의 빈 기간은 만들지 않는다 — 마지막 날이 가입일(사용자 tz)보다 앞이고 요약 소스(회고,
-진행 중·완료 할 일)가 없는 기간. 월간·연간의 회고는 본문이 있는 일일 회고다. 가입 전 날짜로
+진행 중·완료 할 일)가 없는 기간. 월간·연간의 회고는 일일 회고다. 템플릿만 저장된 회고는
+세지 않는다. 가입 전 날짜로
 기록을 남겼으면 만든다.
 
 실행일(`last_summary_date_local`)과 PENDING 행을 먼저 커밋한 뒤 작업을 보내므로, 보내지 못하거나
@@ -40,14 +41,18 @@ from app.retrospective.domain.models.retro_summary import RetroSummary
 from app.retrospective.domain.models.value_objects import SummaryStatus, SummaryType
 from app.retrospective.domain.utils.summary_period import adjust_week_after_start_change
 from app.retrospective.infrastructure.ai.strategies import (
-    SOURCE_TODO_STATUSES,
     find_daily_records,
+    find_source_todos,
+    find_written_entries,
 )
 from app.retrospective.infrastructure.persistence.repositories.journal_entry_repo import (
     JournalEntryRepository,
 )
 from app.retrospective.infrastructure.persistence.repositories.retro_summary_repo import (
     RetroSummaryRepository,
+)
+from app.retrospective.infrastructure.persistence.repositories.retro_template_repo import (
+    RetroTemplateRepository,
 )
 from app.settings.infrastructure.persistence.models.user_settings_model import UserSettingsModel
 from app.shared.domain.utils.id import generate_id
@@ -156,14 +161,12 @@ SourceDays = Callable[[date, date], Awaitable[set[str]]]
 
 
 async def _source_days(session: AsyncSession, user_id: str, start: date, end: date) -> set[str]:
-    """주간 strategy 가 읽는 것과 같은 소스 — 회고와 진행 중·완료 할 일."""
-    entries = await JournalEntryRepository(session).find_by_period(user_id, start, end)
-    todos = await TodoRepository(session).find_by_date_range(
-        user_id, start.isoformat(), end.isoformat()
+    """주간 strategy 가 읽는 것과 같은 소스 — 쓴 회고와 진행 중·완료 할 일."""
+    entries = await find_written_entries(
+        JournalEntryRepository(session), RetroTemplateRepository(session), user_id, start, end
     )
-    return {e.date_key for e in entries} | {
-        t.date_key for t in todos if t.status in SOURCE_TODO_STATUSES
-    }
+    todos = await find_source_todos(TodoRepository(session), user_id, start, end)
+    return {e.date_key for e in entries} | {t.date_key for t in todos}
 
 
 def _has_day(days: set[str], start: date, end: date) -> bool:
@@ -173,7 +176,12 @@ def _has_day(days: set[str], start: date, end: date) -> bool:
 async def _has_daily_records(session: AsyncSession, user_id: str, start: date, end: date) -> bool:
     """월간·연간 strategy 가 읽을 것이 있는지."""
     retros, todos = await find_daily_records(
-        JournalEntryRepository(session), TodoRepository(session), user_id, start, end
+        JournalEntryRepository(session),
+        TodoRepository(session),
+        RetroTemplateRepository(session),
+        user_id,
+        start,
+        end,
     )
     return bool(retros or todos)
 

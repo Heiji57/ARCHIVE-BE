@@ -182,7 +182,7 @@ the format of your output.
 [IN_PROGRESS] means still going on: never write it as finished. A title says nothing about how it \
 felt, what was learned or how it turned out, so do not invent any of that.
 - A date that is not listed, and a month marked "no record", has neither a retrospective nor a \
-todo: nothing is known about it. Do not invent anything for it, and do not fill it from other days \
+finished or ongoing todo: nothing is known about it. Do not invent anything for it, and do not fill it from other days \
 or from calendar events. If the output has a part for such a period (a template may have one \
 section per week or month), say there that there is no record for it."""
 
@@ -369,7 +369,7 @@ def _render_daily_records(
         f"{sum(d in retro_blocks for d in found)}, days from todos only: "
         f"{sum(d in todo_lines for d in found)}]"
         if found
-        else f"[Month {month} — no record (no retrospective, no todo)]"
+        else f"[Month {month} — no record (no retrospective, no finished or ongoing todo)]"
         for month, found in days.items()
     }
     # 제목 줄과 줄바꿈이 쓰는 자리를 먼저 뺀다(블록 뒤마다 최대 2자).

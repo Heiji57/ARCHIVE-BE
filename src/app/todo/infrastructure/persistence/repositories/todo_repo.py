@@ -737,6 +737,19 @@ class TodoRepository(ITodoRepository):
         rows = result.mappings().all()
         return [self._mapping_to_entity(r) for r in rows]
 
+    async def find_occurrences_by_date_range(
+        self, user_id: str, from_date: str, to_date: str
+    ) -> list[Todo]:
+        result = await self._session.execute(
+            select(TodoModel).where(
+                TodoModel.user_id == user_id,
+                TodoModel.series_id.is_not(None),
+                TodoModel.date_key >= from_date,
+                TodoModel.date_key <= to_date,
+            )
+        )
+        return [self._to_entity(m) for m in result.scalars()]
+
     async def find_exceptions_batch(
         self, user_id: str, series_ids: list[str], from_date: str, to_date: str
     ) -> list[Todo]:

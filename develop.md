@@ -1752,7 +1752,7 @@ celery_app.conf.beat_schedule = {
 3. `last_summary_date_local`와 현재 현지 날짜가 같으면 skip (DST fall-back 중복 방지)
 4. 현지 날짜로 그날 차례인 종류를 모두 결정 (1/1 → annual, 매월 1일 → monthly(1/1 포함), 주 시작 요일 → weekly)
 5. 그중 `auto_summary_*` 를 켠 종류마다 task 하나씩 — 서로 기대지 않으며 따로 보낸다(chain 없음). 알림은 그날 가장 긴 기간 하나만
-   - 마지막 날이 가입일(사용자 tz)보다 앞이고 소스(회고, 진행 중·완료 할 일 — 월간·연간의 회고는 본문이 있는 일일 회고)가 없는 기간은 요약 행도 task 도 만들지 않는다. 있던 행은 그대로이고 수동 생성은 영향이 없다.
+   - 마지막 날이 가입일(사용자 tz)보다 앞이고 소스(회고, 진행 중·완료 할 일 — 월간·연간의 회고는 일일 회고, 쓰지 않은 회고는 제외)가 없는 기간은 요약 행도 task 도 만들지 않는다. 있던 행은 그대로이고 수동 생성은 영향이 없다.
 6. fan-out 시 사용자별 결정적 지터 적용 — `countdown = hash(user_id) % SUMMARY_JITTER_SECONDS`
 7. `last_summary_date_local` 갱신
 8. 3~24시간 된 PENDING·IN_PROGRESS 요약을 다시 보냄 — 보내지 못했거나 사라진 작업, 워커가 죽어 멈춘 것
@@ -1772,15 +1772,17 @@ celery_app.conf.beat_schedule = {
 
 | summary_type | Strategy | 데이터 소스 |
 |---|---|---|
-| `weekly`  | `EntriesAndTodosStrategy` | 그 주의 entry 전부 + 진행 중·완료 todo |
-| `monthly` | `DailyRecordsStrategy` | 날마다: 본문이 있는 일일 회고, 없으면 그날의 진행 중·완료 todo 제목 |
+| `weekly`  | `EntriesAndTodosStrategy` | 그 주의 쓴 entry + 진행 중·완료 todo |
+| `monthly` | `DailyRecordsStrategy` | 날마다: 쓴 일일 회고, 없으면 그날의 진행 중·완료 todo 제목 |
 | `annual`  | `DailyRecordsStrategy` | monthly 와 같고 기간만 1년 |
 
-월간·연간은 하위 요약을 읽지 않으므로 종류 사이에 순서가 없다. 조회는 기간당 회고 1번·todo 1번이다.
+월간·연간은 하위 요약을 읽지 않으므로 종류 사이에 순서가 없다. 조회는 기간당 회고 1번(+템플릿 1번)·todo 조회(일반·반복 회차·반복 원본)다.
+
+**쓴 회고** (`domain/utils/written_entry.is_written`): FE 는 일간 회고를 열면 활성 템플릿을 본문으로 저장하므로, 제목 줄·구분선·빈 목록/체크박스/인용 표시만 있거나 사용자의 템플릿 본문과 똑같으면 쓰지 않은 것으로 본다. 요약 입력과 dispatcher 의 빈 기간 판정이 같은 기준이다. todo 의 반복 할 일은 저장된 것만 센다 — 사용자가 손댄 회차(지금 날짜 기준, 옮겨 온 것 포함)와 시리즈의 첫 회차. 손대지 않은 가상 회차는 원본 상태를 물려받을 뿐이라 넣지 않는다.
 
 **월간·연간 입력 길이** (`prompt_builder.py`): 본문 상한은 월간 120,000자, 연간 500,000자. 넘으면 하루치마다 상한을 둬 모든 날을 남긴다. 회고를 먼저 남기고 todo 는 남는 자리(넘칠 때 최소 20%)에 넣는다. 캘린더 일정은 그러고도 남은 자리에만. 연간 500,000자는 Gemini 2.5 Flash 입력 한도(1,048,576 토큰) 안이지만, `GEMINI_TIMEOUT_MS`(60초) 안에 끝나는지는 실제 호출로 확인하지 않았다.
 
-**소스가 없는 기간**: strategy 의 `build_prompt` 가 `None` 을 돌려주면(주간 = 회고·in-progress/done 할일 0건 — 캘린더 일정만 있어도 해당, 월간/연간 = 본문 있는 일일 회고·in-progress/done 할일 0건) task 는 Gemini 를 부르지 않고 locale 별 안내 문구로 `complete(..., is_empty=True)` 하며 알림을 보내지 않는다(SSE completed 는 보냄).
+**소스가 없는 기간**: strategy 의 `build_prompt` 가 `None` 을 돌려주면(주간 = 회고·in-progress/done 할일 0건 — 캘린더 일정만 있어도 해당, 월간/연간 = 쓴 일일 회고·in-progress/done 할일 0건) task 는 Gemini 를 부르지 않고 locale 별 안내 문구로 `complete(..., is_empty=True)` 하며 알림을 보내지 않는다(SSE completed 는 보냄).
 
 ### AI 비용 관리 — 사용량 로깅·한도·운영 체크리스트
 

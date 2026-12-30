@@ -16,6 +16,7 @@ from app.retrospective.domain.models.value_objects import (
     SummaryStatus,
     SummaryType,
 )
+from app.retrospective.domain.utils.written_entry import is_written
 from app.retrospective.infrastructure.ai import prompt_builder
 from app.retrospective.infrastructure.ai.prompt_builder import (
     CalendarEventInput,
@@ -151,7 +152,8 @@ async def test_annual_marks_months_with_nothing(factory):
     body = _body(await _prompt(factory, SummaryType.ANNUAL))
 
     for month in (1, 2, 4, 5, 6, 7, 8, 9, 10, 12):
-        assert f"[Month 2026-{month:02d} — no record (no retrospective, no todo)]" in body
+        empty = "no record (no retrospective, no finished or ongoing todo)"
+        assert f"[Month 2026-{month:02d} — {empty}]" in body
     assert "[Month 2026-11 — days with a retrospective: 0, days from todos only: 1]" in body
 
 
@@ -385,3 +387,178 @@ async def test_one_failed_send_does_not_block_the_others(factory, monkeypatch):
     )
 
     assert len(sent) == 3
+
+
+# ── 쓰지 않은 템플릿 ─────────────────────────────────────────────────────
+
+
+_CUSTOM = "**오늘 한 일**\n- 업무:\n\n**기분**\n"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "## 오늘 한 일\n\n## 배운 것\n\n## 내일 할 일\n\n## 느낀 점",
+        "## 오늘 한 일\n\n- \n* [ ]\n- [x] \n1. \n> \n---\n&nbsp;\n***",
+        "  \n ",
+        "**오늘 한 일**\n\n- 업무:\n**기분**",  # 사용자 템플릿 그대로
+    ],
+)
+def test_unwritten_body(content):
+    assert not is_written(content, [_CUSTOM])
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "## 오늘 한 일\n배포\n## 배운 것",
+        "## 오늘 한 일\n- 배포",
+        "- [ ] 문서 쓰기",
+        "> 좋았다",
+        "#123 해결",
+        "2026.",
+        "1. 회의",
+        "**오늘 한 일**\n- 업무: 배포\n**기분**",  # 템플릿에 한 줄을 채움
+        "**기분**",  # 템플릿의 일부만 남긴 것은 손댄 것
+    ],
+)
+def test_written_body(content):
+    assert is_written(content, [_CUSTOM])
+
+
+async def _template(f, content: str) -> None:
+    async with f.begin() as s:
+        await s.execute(
+            text(
+                "INSERT INTO retro_templates (id, user_id, name, retro_type, content,"
+                " is_default, created_at) VALUES ('tmpl_daily_records', :u, '내 것', 'daily',"
+                " :c, false, now())"
+            ),
+            {"u": _U, "c": content},
+        )
+
+
+@pytest.mark.parametrize("kind", [SummaryType.MONTHLY, SummaryType.ANNUAL])
+async def test_opened_but_unwritten_retro_leaves_the_todos(factory, kind):
+    await _template(factory, _CUSTOM)
+    await _retro(factory, "2026-03-04", "## 오늘 한 일\n\n## 느낀 점")
+    await _retro(factory, "2026-03-05", _CUSTOM)
+    await _todo(factory, "2026-03-04", "기본템플릿날")
+    await _todo(factory, "2026-03-05", "내템플릿날")
+
+    body = _body(await _prompt(factory, kind))
+
+    assert "기본템플릿날" in body and "내템플릿날" in body
+    assert "제목" not in body
+
+
+async def test_only_unwritten_retros_is_an_empty_week_too(factory):
+    await _retro(factory, "2026-03-04", "## 오늘 한 일")
+    week = RetroSummary(
+        id="summ_w",
+        user_id=_U,
+        summary_type=SummaryType.WEEKLY,
+        period_start=date(2026, 3, 2),
+        period_end=date(2026, 3, 8),
+        status=SummaryStatus.IN_PROGRESS,
+        content=None,
+        created_at=datetime(2027, 1, 1, tzinfo=UTC),
+    )
+    async with factory() as s:
+        assert await get_strategy(SummaryType.WEEKLY).build_prompt(s, week, "", "ko") is None
+        assert await dispatch._source_days(s, _U, date(2026, 3, 2), date(2026, 3, 8)) == set()
+        assert not await dispatch._has_daily_records(s, _U, date(2026, 3, 1), date(2026, 3, 31))
+
+
+# ── 반복 할 일 ───────────────────────────────────────────────────────────
+
+
+async def _series(f, start: str, title: str, status: str = "not-start") -> str:
+    base = f"todo_series_{title}"
+    async with f.begin() as s:
+        await s.execute(
+            text(
+                "INSERT INTO todos (id, user_id, date_key, title, status, recurrence_rule,"
+                " created_at) VALUES (:id, :u, :d, :t, :st,"
+                " CAST(:r AS jsonb), now())"
+            ),
+            {"id": base, "u": _U, "d": start, "t": title, "st": status,
+             "r": '{"unit": "week", "interval": 1}'},
+        )
+    return base
+
+
+async def _occurrence(
+    f, base: str, slot: str, status: str, moved_to: str | None = None, deleted: bool = False
+) -> None:
+    async with f.begin() as s:
+        await s.execute(
+            text(
+                "INSERT INTO todos (id, user_id, date_key, title, status, series_id,"
+                " original_date_key, created_at, deleted_at) VALUES (:id, :u, :d, :t, :st, :b,"
+                " :o, now(), CASE WHEN :del THEN now() END)"
+            ),
+            {"id": f"{base}_{slot}"[:60], "u": _U, "d": moved_to or slot,
+             "t": f"회차{slot}", "st": status, "b": base, "o": slot, "del": deleted},
+        )
+
+
+@pytest.mark.parametrize("kind", [SummaryType.MONTHLY, SummaryType.ANNUAL])
+async def test_finished_recurring_occurrences_are_read(factory, kind):
+    base = await _series(factory, "2026-03-02", "운동")  # 3/2, 9, 16, 23, 30
+    await _occurrence(factory, base, "2026-03-02", "done")
+    await _occurrence(factory, base, "2026-03-09", "in-progress", moved_to="2026-03-11")
+    await _occurrence(factory, base, "2026-03-16", "cancelled")
+    await _occurrence(factory, base, "2026-03-23", "done", deleted=True)
+
+    body = _body(await _prompt(factory, kind))
+
+    assert "- [2026-03-02] (no retrospective — from todos)\n    [DONE] 회차2026-03-02" in body
+    moved = "- [2026-03-11] (no retrospective — from todos)\n    [IN_PROGRESS] 회차2026-03-09"
+    assert moved in body
+    for absent in ("2026-03-09]", "2026-03-16", "2026-03-23", "2026-03-30", "운동"):
+        assert absent not in body
+
+
+async def test_recurring_todo_counts_as_a_source_before_signup(factory):
+    base = await _series(factory, "2026-03-02", "운동")
+    async with factory() as s:
+        march = (date(2026, 3, 1), date(2026, 3, 31))
+        assert not await dispatch._has_daily_records(s, _U, *march)  # 시작 안 한 회차뿐
+        await _occurrence(factory, base, "2026-03-09", "done")
+        assert await dispatch._has_daily_records(s, _U, *march)
+        assert await dispatch._source_days(s, _U, *march) == {"2026-03-09"}
+
+
+async def test_occurrence_moved_out_of_the_period_is_not_read(factory):
+    base = await _series(factory, "2026-03-02", "운동")
+    await _occurrence(factory, base, "2026-03-30", "done", moved_to="2026-04-01")
+
+    assert await _prompt(factory, SummaryType.MONTHLY) is None
+
+
+async def test_occurrence_moved_into_the_period_is_read(factory):
+    base = await _series(factory, "2026-02-23", "운동")
+    await _occurrence(factory, base, "2026-02-23", "done", moved_to="2026-03-01")
+
+    assert "- [2026-03-01]" in _body(await _prompt(factory, SummaryType.MONTHLY))
+
+
+async def test_done_series_counts_only_the_first_and_touched_occurrences(factory):
+    """완료한 할 일을 반복으로 바꾸면 손대지 않은 회차도 완료로 보인다 — 한 일이 아니다."""
+    base = await _series(factory, "2026-03-02", "운동", status="done")
+    await _occurrence(factory, base, "2026-03-16", "done")
+
+    body = _body(await _prompt(factory, SummaryType.MONTHLY))
+
+    assert "- [2026-03-02] (no retrospective — from todos)\n    [DONE] 운동" in body
+    assert "- [2026-03-16]" in body
+    for absent in ("2026-03-09", "2026-03-23", "2026-03-30"):
+        assert absent not in body
+
+
+async def test_cancelled_first_occurrence_of_a_done_series_is_not_read(factory):
+    base = await _series(factory, "2026-03-02", "운동", status="done")
+    await _occurrence(factory, base, "2026-03-02", "cancelled")
+
+    assert await _prompt(factory, SummaryType.MONTHLY) is None
